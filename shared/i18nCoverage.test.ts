@@ -10,7 +10,7 @@ import { hasHangul } from "../hub/testing.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const DIRS = ["hub", "mcp", "cli", "shared", "admin/src"];
-const EXCLUDE = new Set(["hub/testing.ts", "hub/messages.ts", "mcp/messages.ts", "mcp/tools.ts", "cli/messages.ts", "shared/messages.ts", "admin/src/messages.ts"]);
+const EXCLUDE = new Set(["hub/testing.ts", "hub/messages.ts", "mcp/messages.ts", "mcp/wikiMessages.ts", "mcp/tools.ts", "cli/messages.ts", "shared/messages.ts", "admin/src/messages.ts"]);
 
 function sourceFiles(): string[] {
   const out: string[] = [];

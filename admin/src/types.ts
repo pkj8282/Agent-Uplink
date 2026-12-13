@@ -5,6 +5,8 @@ export interface AdminConfig {
   maxChannelsPerServer: number;
   allowDevDelete: boolean;
   inboxMaxBatch: number;
+  /** Wiki(v3.3) 켜짐. 구버전 Hub는 없음. */
+  wiki?: boolean;
   /** 구버전 Hub는 없음. */
   language?: LangSetting;
 }
@@ -17,7 +19,7 @@ export interface SnapshotDm { channelId: string; members: string[]; label: strin
 
 export interface TrashItem {
   id: string;
-  kind: "channel" | "server" | "account" | "orphan" | "dm";
+  kind: "channel" | "server" | "account" | "orphan" | "dm" | "wiki";
   name: string;
   serverName?: string;
   deletedAt: number;

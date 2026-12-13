@@ -865,3 +865,14 @@ test("joined_servers_line_uses_account_view: 계정 줄은 참가자 관점(계�
   assert.equal(joinedServersLine("a", s, {}), "참가 서버: 프로젝트, 디자인", "서버 관점엔 B가 없어도 계정 관점에 있으면 보임(어긋남이 드러남)");
 });
 
+test("wiki_switch: 켜기 값을 그대로 보내고, 구버전 Hub에는 보내지 않는다(v3.3)", () => {
+  const base = { maxChannelsPerServer: "30", inboxMaxBatch: "200", allowDevDelete: false };
+  for (const wiki of [true, false]) assert.equal((parseConfigForm({ ...base, wiki }) as any).patch.wiki, wiki);
+  assert.equal("wiki" in (parseConfigForm(base) as any).patch, false);
+  for (const lang of ["ko", "en"] as const) {
+    setLang(lang);
+    assert.equal(trashKindLabel("wiki"), "Wiki");
+    for (const code of ["wiki_cell_taken", "wiki_space_missing", "wiki_item_missing", "wiki_file_broken"]) assert.notEqual(opErrorMessage(code, "원문"), "원문", code);
+  }
+  setLang("ko");
+});

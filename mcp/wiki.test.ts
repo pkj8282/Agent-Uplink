@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { hasHangul, startTestHub } from "../hub/testing.js";
-import { fmtWiki, WIKI_MCP } from "./wiki.js";
+import { fmtWiki } from "./wiki.js";
+import { WIKI_MCP } from "./wikiMessages.js";
 
 const ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.ts");
 

@@ -9,9 +9,11 @@ export interface ConfigFormInput {
   maxChannelsPerServer: string;
   inboxMaxBatch: string;
   allowDevDelete: boolean;
+  /** undefined = Wiki를 모르는 구버전 Hub(보내지 않는다). */
+  wiki?: boolean;
 }
 
-export type ParseResult = { ok: true; patch: Required<Omit<ConfigPatch, "language">> } | { ok: false; error: string };
+export type ParseResult = { ok: true; patch: Required<Omit<ConfigPatch, "language" | "wiki">> & Pick<ConfigPatch, "wiki"> } | { ok: false; error: string };
 
 /** "1 이상 안전 정수" 문자열만 숫자로. 아니면 null. */
 function posInt(raw: string): number | null {
@@ -27,7 +29,7 @@ export function parseConfigForm(input: ConfigFormInput): ParseResult {
   if (max === null) return { ok: false, error: tr("form_max_invalid") };
   const batch = posInt(input.inboxMaxBatch);
   if (batch === null) return { ok: false, error: tr("form_batch_invalid") };
-  return { ok: true, patch: { maxChannelsPerServer: max, inboxMaxBatch: batch, allowDevDelete: input.allowDevDelete } };
+  return { ok: true, patch: { maxChannelsPerServer: max, inboxMaxBatch: batch, allowDevDelete: input.allowDevDelete, ...(input.wiki === undefined ? {} : { wiki: input.wiki }) } };
 }
 
 export interface FormMessage { text: string; kind: "ok" | "err" | "dirty" }
@@ -83,7 +85,7 @@ export function displayName(s: string, max = 80): string {
   return oneLine(s, max);
 }
 
-const KIND_KEY: Record<TrashItem["kind"], AdminKey> = { channel: "kind_channel", server: "kind_server", account: "kind_account", orphan: "kind_orphan", dm: "kind_dm" };
+const KIND_KEY: Record<TrashItem["kind"], AdminKey> = { channel: "kind_channel", server: "kind_server", account: "kind_account", orphan: "kind_orphan", dm: "kind_dm", wiki: "kind_wiki" };
 
 export function trashKindLabel(kind: TrashItem["kind"]): string {
   return tr(KIND_KEY[kind]);
@@ -147,6 +149,10 @@ const CODE_KEY: Record<string, AdminKey> = {
   dm_not_found: "op_dm_not_found",
   dm_member_missing: "op_dm_member_missing",
   dm_exists: "op_dm_exists",
+  wiki_cell_taken: "op_wiki_cell_taken",
+  wiki_space_missing: "op_wiki_space_missing",
+  wiki_item_missing: "op_wiki_item_missing",
+  wiki_file_broken: "op_wiki_file_broken",
   io_error: "op_io_error",
 };
 

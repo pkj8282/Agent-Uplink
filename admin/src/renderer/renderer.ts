@@ -112,6 +112,9 @@ function renderConfig(c: AdminConfig): void {
   byId<HTMLInputElement>("cfg-max").value = String(c.maxChannelsPerServer);
   byId<HTMLInputElement>("cfg-batch").value = String(c.inboxMaxBatch);
   byId<HTMLInputElement>("cfg-dev-delete").checked = c.allowDevDelete;
+  const wiki = byId<HTMLInputElement>("cfg-wiki");
+  wiki.checked = c.wiki === true;
+  wiki.disabled = c.wiki === undefined; // 구버전 Hub
 }
 
 /** 확인 대화상자 → 삭제(휴지통으로) → 새로고침. 결과는 작업 메시지 영역에 남긴다(배너와 분리). */
@@ -1003,6 +1006,7 @@ byId<HTMLFormElement>("config-form").addEventListener("submit", async (e) => {
     maxChannelsPerServer: byId<HTMLInputElement>("cfg-max").value,
     inboxMaxBatch: byId<HTMLInputElement>("cfg-batch").value,
     allowDevDelete: byId<HTMLInputElement>("cfg-dev-delete").checked,
+    ...(byId<HTMLInputElement>("cfg-wiki").disabled ? {} : { wiki: byId<HTMLInputElement>("cfg-wiki").checked }),
   });
   if (!parsed.ok) { showFormMessage(formState.failed(parsed.error)); return; }
   const r = await window.admin.setConfig(parsed.patch);
