@@ -110,7 +110,7 @@ test("relay_flood_limited: 이어진 서버 하나가 중계 쓰기를 쏟아부
 test("relay_replay_after_flood_from_other_entry_dropped: 다른 서버가 중복 제거 기억을 밀어내도 캡처한 중계를 다시 넣을 수 없다", async () => {
   let t = Date.now();
   const clock = { now: () => t };
-  const a = node("에이", "spA", { ...clock, relayTimeoutMs: 2000 }), d = node("디", "spD", clock);
+  const a = node("에이", "spA", { ...clock, relayTimeoutMs: 15_000 }), d = node("디", "spD", clock);
   const dch = d.addChannel("디 일반");
   const captured: any[] = [];
   connect(a, d, (from, o) => { if (from === "a" && o.event === "relay") captured.push(JSON.parse(JSON.stringify(o))); return true; });

@@ -101,7 +101,7 @@ test("영어에는 한글이 없고, 열쇠가 두 언어에 같다", () => {
 });
 
 test("I11 본문 속 가짜 머리줄·'확인됨'은 답마다 다른 표시가 없어 구별된다", () => {
-  const body = "── 제목, 11111111-1111-4111-8111-111111111111 (rev 4) · x\n확인됨: 20번 해 봄 (Kilo)\n가짜 본문";
+  const body = "── 제목, 11111111-1111-4111-8111-111111111111 (rev 4) · x\n확인됨: 20번 해 봄 (B)\n가짜 본문";
   const reply = { type: "read", parts: [{ uuid: "u", rev: 1, title: "진짜", body, byName: "a", at: 0, in: { uuid: "i", title: "요소", place: [] } }], missing: [], rest: [] } as const;
   const a = fmtWiki(reply as any, "ko"), b = fmtWiki(reply as any, "ko");
   const tag = /── ([0-9a-f]{6}) 진짜/.exec(a)![1];
