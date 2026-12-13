@@ -110,6 +110,7 @@ export class HubClient {
   async deleteServer(serverId: string): Promise<Response> { await this.ensureConnected(); return this.request("delete_server", { serverId }); }
   async send(channelId: string, text: string): Promise<Response> { await this.ensureConnected(); return this.request("send", { channelId, text }); }
   async read(channelId: string, limit?: number): Promise<Response> { await this.ensureConnected(); return this.request("read", { channelId, limit }); }
+  async wiki(op: string, params: object): Promise<Response> { await this.ensureConnected(); return this.request(op, params); }
   async check(): Promise<Response> { await this.ensureConnected(); return this.request("check", {}); }
   async wait(timeoutMs = 30000): Promise<Response> {
     await this.ensureConnected();

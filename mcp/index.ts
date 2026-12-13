@@ -10,11 +10,12 @@ import { AccountSession } from "./session.js";
 import { oneLine } from "./text.js";
 import { fmtItems, fmtMessages, fmtServer } from "./format.js";
 import { resolveDataDir } from "../shared/clientKey.js";
-import { currentLang } from "../shared/langConfig.js";
+import { currentLang, readWiki } from "../shared/langConfig.js";
 import { MAX_TEXT_LENGTH } from "../shared/protocol.js";
 import { nameSchema } from "./schemas.js";
 import { toolTexts } from "./tools.js";
 import { mcpMsg, type McpKey } from "./messages.js";
+import { registerWiki, wikiInstructions } from "./wiki.js";
 
 // --- 계정 부트스트랩 ---
 // UPLINK_ACCOUNT가 있으면 그 계정으로 고정(기존 동작). 없으면 use_account로 역할을 고를 때까지 로그인하지 않는다.
@@ -33,9 +34,10 @@ const session = new AccountSession(client, roles, pinnedUuid);
 // 응답 문구는 호출마다 현재 언어(m)로 만든다.
 const REG_LANG = currentLang(dataDir);
 const T = toolTexts(REG_LANG);
+const WIKI_ON = readWiki(dataDir);
 const m = (key: McpKey, params?: object) => mcpMsg(client.lang(), key, params);
 
-const server = new McpServer({ name: "agent-uplink", version: "3.2.0" }, { instructions: T.instructions });
+const server = new McpServer({ name: "agent-uplink", version: "3.2.0" }, { instructions: T.instructions + (WIKI_ON ? wikiInstructions(REG_LANG) : "") });
 
 // 도구 성격 표시(클라이언트가 삭제 전 확인을 띄우는 등에 쓴다). 관리 도구는 이 PC 안이라 openWorld false,
 // 메시지 도구(send·read·check·wait)는 v3.0부터 다른 PC(통신 서버)의 채널에도 닿으므로 openWorld true.
@@ -338,6 +340,15 @@ server.registerTool(
     return r.ok ? text(fmtItems(r.items, client.lang())) : text(session.explainError(r), true);
   }),
 );
+
+// Wiki(v3.3)는 켜져 있을 때만 — 안 쓰는 세션의 명령 목록이 길어지지 않게.
+if (WIKI_ON) {
+  registerWiki(server, {
+    lang: REG_LANG, now: () => client.lang(), gated,
+    request: (op, params) => client.wiki(op, params),
+    explain: (r) => session.explainError(r),
+  });
+}
 
 /**
  * 호스트가 입력(stdin)을 닫으면 끝낸다. Hub 연결이 이벤트 루프를 붙잡아 프로세스가 남으면 역할이 계속 "사용 중"이고
