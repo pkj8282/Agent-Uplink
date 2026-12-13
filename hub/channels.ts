@@ -7,6 +7,8 @@ import { writeFileAtomic } from "./fsutil.js";
 interface Entry {
   channel: Channel;
   ring: Message[];
+  /** 로그 파일에 메모리(ring)보다 옛 글이 있을 수 있는가. */
+  older: boolean;
   seq: number;
   file: string;
 }
@@ -52,31 +54,42 @@ export class ChannelStore {
   private load(ch: Channel, file?: string): void {
     file ??= this.pathFor(ch);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const entry: Entry = { channel: ch, ring: [], seq: 0, file };
+    const entry: Entry = { channel: ch, ring: [], older: false, seq: 0, file };
     if (fs.existsSync(file)) {
       const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+      entry.older = lines.length > this.ringSize;
       for (const line of lines.slice(-this.ringSize)) {
-        try {
-          const m = JSON.parse(line) as Message;
-          // 디스크 입구(v2.1.2): 보낸 이름과 본문(줄바꿈·탭은 유지)
-          const at = { source: "disk" as const, where: "log", account: String(m.from) };
-          if (typeof m.fromName === "string") m.fromName = this.guard(m.fromName, { ...at, field: "fromName" });
-          if (typeof m.text === "string") m.text = this.guard(m.text, { ...at, field: "text", keepLineBreaks: true });
-          if (m.origin && typeof m.origin === "object") {
-            m.origin = {
-              scope: "remote",
-              spaceName: this.guard(String(m.origin.spaceName ?? ""), { ...at, field: "spaceName" }),
-              hubUser: this.guard(String(m.origin.hubUser ?? ""), { ...at, field: "hubUser" }),
-            };
-          }
-          entry.ring.push(m);
-          if (m.seq > entry.seq) entry.seq = m.seq;
-        } catch {
-          // 손상 줄 무시
-        }
+        const m = this.parseLine(line);
+        if (!m) continue;
+        entry.ring.push(m);
+        if (m.seq > entry.seq) entry.seq = m.seq;
       }
+      // 최근 줄이 전부 손상됐으면 번호를 옛 글에서 이어 간다(1로 돌아가지 않게)
+      if (!entry.ring.length && entry.older) entry.seq = this.olderThanRing(entry).at(-1)?.seq ?? 0;
     }
     this.entries.set(ch.id, entry);
+  }
+
+  /** 로그 한 줄. 손상 줄은 null. */
+  private parseLine(line: string): Message | null {
+    try {
+      const m = JSON.parse(line) as Message;
+      if (!Number.isSafeInteger(m.seq)) return null;
+      // 디스크 입구(v2.1.2): 보낸 이름과 본문(줄바꿈·탭은 유지)
+      const at = { source: "disk" as const, where: "log", account: String(m.from) };
+      if (typeof m.fromName === "string") m.fromName = this.guard(m.fromName, { ...at, field: "fromName" });
+      if (typeof m.text === "string") m.text = this.guard(m.text, { ...at, field: "text", keepLineBreaks: true });
+      if (m.origin && typeof m.origin === "object") {
+        m.origin = {
+          scope: "remote",
+          spaceName: this.guard(String(m.origin.spaceName ?? ""), { ...at, field: "spaceName" }),
+          hubUser: this.guard(String(m.origin.hubUser ?? ""), { ...at, field: "hubUser" }),
+        };
+      }
+      return m;
+    } catch {
+      return null;
+    }
   }
 
   getChannel(id: string): Channel | undefined {
@@ -88,7 +101,7 @@ export class ChannelStore {
     if (!e) throw new Error(`Channel not found: ${channelId}`);
     const msg: Message = { seq: ++e.seq, ts: Date.now(), channelId, from, fromName, text, ...(origin ? { origin } : {}) };
     e.ring.push(msg);
-    if (e.ring.length > this.ringSize) e.ring.shift();
+    this.trimRing(e);
     try {
       fs.appendFileSync(e.file, JSON.stringify(msg) + "\n");
     } catch {
@@ -106,7 +119,7 @@ export class ChannelStore {
     const msg: Message = { ...m, channelId };
     e.seq = m.seq;
     e.ring.push(msg);
-    if (e.ring.length > this.ringSize) e.ring.shift();
+    this.trimRing(e);
     try {
       fs.appendFileSync(e.file, JSON.stringify(msg) + "\n");
     } catch {
@@ -160,6 +173,69 @@ export class ChannelStore {
     const e = this.entries.get(channelId);
     if (!e) return [];
     return e.ring.slice(-limit);
+  }
+
+  /** 지금까지의 마지막 번호(없는 채널은 0). */
+  lastSeq(channelId: string): number {
+    return this.entries.get(channelId)?.seq ?? 0;
+  }
+
+  /** 번호 바닥을 올린다: 정리로 로그가 비면 다시 켤 때 번호가 1로 돌아가, 이미 읽은 위치보다 작은 새 글이 안 보이게 된다. */
+  raiseSeq(channelId: string, floor: number): void {
+    const e = this.entries.get(channelId);
+    if (e && floor > e.seq) e.seq = floor;
+  }
+
+  /** after 다음 글부터 최대 max개(번호 오름차순, v3.2 읽은 위치). 메모리에 있는 최근 글보다 옛것은 로그 파일에서 읽는다. */
+  since(channelId: string, after: number, max: number): Message[] {
+    const e = this.entries.get(channelId);
+    if (!e || after >= e.seq) return [];
+    const out: Message[] = [];
+    if (e.older && after + 1 < (e.ring[0]?.seq ?? Infinity)) {
+      for (const m of this.olderThanRing(e)) {
+        if (out.length >= max) return out;
+        if (m.seq > after) out.push(m);
+      }
+    }
+    for (const m of e.ring) {
+      if (out.length >= max) break;
+      if (m.seq > after) out.push(m);
+    }
+    return out;
+  }
+
+  /** ts 시각 이후 첫 글의 바로 앞 번호. 그런 글이 없으면 마지막 번호. */
+  seqBefore(channelId: string, ts: number): number {
+    const e = this.entries.get(channelId);
+    if (!e) return 0;
+    if (e.older && (e.ring[0]?.ts ?? Infinity) >= ts) {
+      for (const m of this.olderThanRing(e)) if (m.ts >= ts) return m.seq - 1;
+    }
+    const first = e.ring.find((m) => m.ts >= ts);
+    return first ? first.seq - 1 : e.seq;
+  }
+
+  private trimRing(e: Entry): void {
+    if (e.ring.length <= this.ringSize) return;
+    e.ring.shift();
+    e.older = true;
+  }
+
+  /** 로그 파일에서 메모리의 첫 글보다 앞선 글들. */
+  private olderThanRing(e: Entry): Message[] {
+    let lines: string[];
+    try {
+      lines = fs.readFileSync(e.file, "utf8").split("\n");
+    } catch {
+      return [];
+    }
+    const out: Message[] = [];
+    for (const line of lines) {
+      if (!line) continue;
+      const m = this.parseLine(line);
+      if (m && m.seq < (e.ring[0]?.seq ?? Infinity)) out.push(m);
+    }
+    return out;
   }
 
   /** 채널 메타·인메모리 로그를 제거한다(라우팅 불가). 로그 파일은 휴지통 이동(trashOps)이 맡는다. */

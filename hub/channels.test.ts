@@ -93,3 +93,77 @@ test("prune: 고른 메시지만 파일·메모리에서 지우고, 다음 appen
   s2.register({ id: "c", kind: "server", label: "S/c", members: null });
   assert.equal(s2.append("c", "u", "n", "f").seq, 6);
 });
+
+// ───── 읽은 위치 뒤의 글 읽기(v3.2) ─────
+function filled(n: number, ringSize = 3, dir = tmp()) {
+  const s = new ChannelStore({ dir, ringSize });
+  s.register({ id: "lobby", kind: "server", label: "l", members: null });
+  for (let i = 1; i <= n; i++) s.append("lobby", "u1", "A", "m" + i);
+  return { s, dir };
+}
+
+test("since_reads_beyond_ring: 메모리에 없는 옛 글은 파일에서 이어 읽는다", () => {
+  const { s, dir } = filled(10);
+  assert.deepEqual(s.since("lobby", 2, 100).map((m) => m.seq), [3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(s.since("lobby", 8, 100).map((m) => m.text), ["m9", "m10"]);
+  assert.deepEqual(s.since("lobby", 10, 100), []);
+  assert.deepEqual(s.since("none", 0, 100), []);
+  const r = new ChannelStore({ dir, ringSize: 3 });
+  r.register({ id: "lobby", kind: "server", label: "l", members: null });
+  assert.equal(r.lastSeq("lobby"), 10);
+  assert.equal(r.since("lobby", 0, 100).length, 10);
+});
+
+test("since_limit: 상한까지만, 앞에서부터", () => {
+  const { s } = filled(10);
+  assert.deepEqual(s.since("lobby", 1, 4).map((m) => m.seq), [2, 3, 4, 5]);
+  assert.deepEqual(s.since("lobby", 7, 2).map((m) => m.seq), [8, 9]);
+});
+
+test("since_survives_broken_lines: 파일의 손상된 줄은 건너뛰고, 파일이 사라져도 메모리 것은 준다", () => {
+  const { s, dir } = filled(6);
+  const f = path.join(dir, "servers", "lobby.jsonl");
+  const lines = fs.readFileSync(f, "utf8").split("\n");
+  lines[1] = "{손상";
+  fs.writeFileSync(f, lines.join("\n"));
+  assert.deepEqual(s.since("lobby", 0, 100).map((m) => m.seq), [1, 3, 4, 5, 6]);
+  fs.rmSync(f);
+  assert.deepEqual(s.since("lobby", 0, 100).map((m) => m.seq), [4, 5, 6]);
+});
+
+test("seq_before: 그 시각 이후 첫 글의 바로 앞 번호", () => {
+  const s = new ChannelStore({ dir: tmp(), ringSize: 2 });
+  s.register({ id: "r:x", kind: "server", label: "l", members: null });
+  for (const [seq, ts] of [[1, 100], [2, 200], [3, 300], [4, 400]]) s.appendExternal("r:x", { seq, ts, from: "u", fromName: "U", text: "t" + seq });
+  assert.equal(s.seqBefore("r:x", 50), 0);
+  assert.equal(s.seqBefore("r:x", 200), 1);
+  assert.equal(s.seqBefore("r:x", 201), 2);
+  assert.equal(s.seqBefore("r:x", 400), 3);
+  assert.equal(s.seqBefore("r:x", 500), 4, "없으면 마지막 번호");
+  assert.equal(s.seqBefore("none", 0), 0);
+});
+
+test("raise_seq: 번호 바닥을 올리면 다음 글은 그 뒤 번호, 내리지는 않는다", () => {
+  const { s } = filled(2);
+  s.raiseSeq("lobby", 50);
+  assert.equal(s.lastSeq("lobby"), 50);
+  s.raiseSeq("lobby", 10);
+  assert.equal(s.append("lobby", "u1", "A", "x").seq, 51);
+  assert.deepEqual(s.since("lobby", 50, 10).map((m) => m.text), ["x"]);
+});
+
+test("since_older_with_broken_tail: 최근 줄이 손상돼 메모리가 덜 차도 파일의 옛 글을 찾는다", () => {
+  const { dir } = filled(6);
+  const f = path.join(dir, "servers", "lobby.jsonl");
+  const lines = fs.readFileSync(f, "utf8").trim().split("\n");
+  for (const broken of [[4], [3, 4, 5]]) {
+    const l = [...lines];
+    for (const i of broken) l[i] = "{손상";
+    fs.writeFileSync(f, l.join("\n") + "\n");
+    const r = new ChannelStore({ dir, ringSize: 3 });
+    r.register({ id: "lobby", kind: "server", label: "l", members: null });
+    const want = [1, 2, 3, 4, 5, 6].filter((n) => !broken.includes(n - 1));
+    assert.deepEqual(r.since("lobby", 0, 100).map((m) => m.seq), want);
+    assert.equal(r.seqBefore("lobby", 0), 0);
+  }
+});
