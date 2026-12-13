@@ -61,7 +61,7 @@ test("deleteConfirmMessage는 대상·영향 범위와 휴지통 이동(복원 �
     assert.match(m, /휴지통 탭에서 복원할 수 있습니다/);
     assert.doesNotMatch(m, /되돌릴 수 없습니다/);
   }
-  assert.match(acc, /알림은 복원되지 않습니다/); // 인박스 알림은 영구 삭제
+  assert.match(acc, /안 읽은 글부터 이어서/); // 읽은 위치도 휴지통에 같이 넣는다(v3.2)
 });
 
 test("dmCountOf와 memberNames는 DM 멤버를 이름으로 보여주고 모르는 uuid를 표시한다", () => {

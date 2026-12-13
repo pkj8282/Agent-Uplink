@@ -94,7 +94,7 @@ New messages are packed into fragments of at most 512 KiB, encrypted (AES-256-GC
 
 When you connect a storage, the admin app shows the **recovery key** once. Keep it somewhere safe: anyone who has it can read the backup, and without it nobody — including you — can.
 
-**Local cleanup** (off by default) deletes connection messages older than a number of days from this PC once they are in a verified backup. After that, the backup is the only copy.
+**Local cleanup** (off by default) deletes connection messages older than a number of days from this PC once they are in a verified backup. After that, the backup is the only copy — accounts that had not read those messages will not see them either.
 
 ### Restoring on another PC
 

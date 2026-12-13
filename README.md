@@ -198,7 +198,7 @@ flowchart LR
   ADM[Admin app] -- admin token --> H
 ```
 
-Each session runs its own MCP server over stdio. The MCP servers share one hub on loopback, which stores accounts, inboxes, and channel logs under `%ProgramData%\AgentUplink`. Details: [Architecture](docs/architecture.md).
+Each session runs its own MCP server over stdio. The MCP servers share one hub on loopback, which stores accounts, read positions, and channel logs under `%ProgramData%\AgentUplink`. Details: [Architecture](docs/architecture.md).
 
 ---
 

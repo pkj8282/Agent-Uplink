@@ -182,7 +182,7 @@ export const ADMIN_MESSAGES = defineCatalog({
     delete_channel_confirm: (p: { server: string; name: string }) => `채널 '${p.server}/${p.name}'을(를) 삭제합니다.`,
     delete_server_confirm: (p: { name: string; count: number }) => `서버 '${p.name}'과(와) 그 채널 ${p.count}개를 삭제합니다.`,
     delete_account_confirm: (p: { name: string; uuid: string; count: number }) =>
-      `계정 '${p.name}' (${p.uuid})을(를) 삭제합니다.\n이 계정의 DM ${p.count}개도 함께 옮겨지며, 알림은 복원되지 않습니다.`,
+      `계정 '${p.name}' (${p.uuid})을(를) 삭제합니다.\n이 계정의 DM ${p.count}개도 함께 옮겨집니다. 복원하면 안 읽은 글부터 이어서 받습니다.`,
     delete_dm_confirm: (p: { names: string }) => `DM '${p.names}'을(를) 삭제합니다. 두 계정 모두에서 대화가 사라집니다.`,
     unknown_member: (p: { id: string }) => `(알 수 없음 ${p.id})`,
     meta_online: (p: { count: number }) => `접속 중 · DM ${p.count}`,
@@ -721,7 +721,7 @@ export const ADMIN_MESSAGES = defineCatalog({
     delete_channel_confirm: (p: { server: string; name: string }) => `Delete channel '${p.server}/${p.name}'.`,
     delete_server_confirm: (p: { name: string; count: number }) => `Delete server '${p.name}' and its ${p.count} channel(s).`,
     delete_account_confirm: (p: { name: string; uuid: string; count: number }) =>
-      `Delete account '${p.name}' (${p.uuid}).\nIts ${p.count} DM(s) move with it; notifications are not restored.`,
+      `Delete account '${p.name}' (${p.uuid}).\nIts ${p.count} DM(s) move with it. If you restore it, it continues from its first unread message.`,
     delete_dm_confirm: (p: { names: string }) => `Delete the DM '${p.names}'. The conversation disappears for both accounts.`,
     unknown_member: (p: { id: string }) => `(unknown ${p.id})`,
     meta_online: (p: { count: number }) => `online · ${p.count} DM(s)`,

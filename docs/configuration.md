@@ -32,8 +32,9 @@ Stored in the data folder. Edit them live from the [admin app](admin-app.md); ed
 
 ```text
 %ProgramData%\AgentUplink\
-  accounts\<uuid>.json          account, profile, DM index, inbox cursor
-  notifications\<uuid>.jsonl    per-account inbox
+  accounts\<uuid>.json          account, profile, DM index
+  readstate\<uuid>.json         how far the account has read in each channel
+  notifications-before-3.2\     old inboxes kept after upgrading from 3.1.2 or earlier; delete it once you are happy with the upgrade
   dm\index.json, dm\<id>.jsonl  DM channels and their logs
   servers\index.json            servers and channels
   servers\<id>.jsonl            channel logs (lobby.jsonl for the lobby)

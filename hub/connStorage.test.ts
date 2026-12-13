@@ -195,6 +195,11 @@ test("restore_e2e_new_hub: Hub X의 백업을 새 Hub Y가 저장소 정보+복�
     const yc = new TestClient(Y.port);
     await yc.ready();
     const yreq = (op: string, p: object = {}) => yc.req(op, { token: yToken, ...p }) as Promise<any>;
+    // 연결 계정은 통신이 켜져 있을 때만 로그인(기존 설계) — 새 PC도 통신 서버를 켠다
+    await yreq("admin_conn_enable_server", { port: await freePort(), bindHost: "127.0.0.1", profile: "tls13-chacha20", spaceName: "새 PC" });
+    const old = new TestClient(Y.port);
+    await old.ready();
+    assert.equal((await old.req("login", { uuid: "y-old", area: "connection" })).ok, true);
     const input = { kind: "github", repo: "o/r", ghToken: TOKEN, recoveryKey };
     assert.equal((await yreq("admin_conn_storage_restore_scan", { ...input, recoveryKey: "AAAA" })).code, "recovery_key_invalid");
     const scan = await yreq("admin_conn_storage_restore_scan", input);
@@ -209,13 +214,16 @@ test("restore_e2e_new_hub: Hub X의 백업을 새 Hub Y가 저장소 정보+복�
     const srv = st.comms.find((s: { name: string }) => s.name === "되살림");
     assert.ok(srv, JSON.stringify(st.comms));
     assert.equal(srv.channels[0].name, "팀작업/main");
-    // 연결 계정은 통신이 켜져 있을 때만 로그인(기존 설계) — 새 PC도 통신 서버를 켠다
-    await yreq("admin_conn_enable_server", { port: await freePort(), bindHost: "127.0.0.1", profile: "tls13-chacha20", spaceName: "새 PC" });
     const ai = new TestClient(Y.port);
     await ai.ready();
     assert.equal((await ai.req("login", { uuid: "y-ai", area: "connection" })).ok, true);
     const msgs = (await ai.req("read", { channelId: srv.channels[0].channelId })).messages ?? [];
     assert.deepEqual(msgs.map((m: { text: string }) => m.text), ["예전 대화 1", "예전 대화 2"]);
+    // 되살린 지난 대화는 원래 있던 연결 계정에게도 새 글로 알리지 않고, 그 뒤의 글만 알린다(v3.2)
+    assert.deepEqual((await old.req("check")).items, []);
+    await ai.req("send", { channelId: srv.channels[0].channelId, text: "복원 뒤 새 글" });
+    assert.deepEqual((await old.req("check")).items!.map((i) => i.text), ["복원 뒤 새 글"]);
+    old.close();
     // 토큰·복구 키는 Y에 남지 않는다
     const all: string[] = [];
     const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else all.push(fs.readFileSync(p, "latin1")); } };
