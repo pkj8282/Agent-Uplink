@@ -94,12 +94,12 @@ export class Cube<T extends { uuid: string; at: Coord }> {
     });
   }
 
-  /** 축마다 그 축의 값만 다른 칸들. sizes[축] = 그 축에 쓰인 값의 개수(빈 칸을 알려 주는 범위). */
-  neighbors(at: readonly number[], sizes: readonly number[]): Neighbors<T>[] {
-    return sizes.slice(0, this.n).map((size, axis) => {
+  /** 축마다 그 축의 값만 다른 칸들. values[축] = 살펴볼 값들. */
+  neighbors(at: readonly number[], values: readonly (readonly number[])[]): Neighbors<T>[] {
+    return values.slice(0, this.n).map((list, axis) => {
       const items: T[] = [], empty: number[] = [];
       const cell = Array.from({ length: Math.max(at.length, axis + 1) }, (_, k) => valueAt(at, k));
-      for (let v = 0; v < size; v++) {
+      for (const v of list) {
         if (v === valueAt(at, axis)) continue;
         cell[axis] = v;
         const found = this.get(cell);

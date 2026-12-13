@@ -86,7 +86,7 @@ test("롤업과 드릴다운: 접은 묶음을 펼치면 그 안의 요소가 �
 
 test("이웃: 축마다 한 칸만 다른 요소와 빈 칸. 축을 늘리면 방향이 늘어난다", () => {
   const c = cube(2, it("UI버그", 0, 0), it("전투버그", 1, 0), it("저장버그", 2, 0), it("저장방법", 2, 1));
-  const near = (sizes: number[]) => c.neighbors([1, 0], sizes).map((n) => ({ axis: n.axis, 있음: ids(n.items), 빈칸: n.empty }));
+  const near = (sizes: number[]) => c.neighbors([1, 0], sizes.map((n) => Array.from({ length: n }, (_, i) => i))).map((n) => ({ axis: n.axis, 있음: ids(n.items), 빈칸: n.empty }));
   assert.deepEqual(near([3, 2]), [{ axis: 0, 있음: ["UI버그", "저장버그"].sort(), 빈칸: [] }, { axis: 1, 있음: [], 빈칸: [1] }]);
   c.extend(3);
   c.add(it("전투버그자세히", 1, 0, 1));
