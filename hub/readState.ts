@@ -78,14 +78,15 @@ export class ReadState {
     return path.join(this.dir, `${uuid}.json`);
   }
 
-  private save(uuid: string): void {
+  private save(uuid: string): boolean {
     const s = this.states.get(uuid);
-    if (!s || this.blocked.has(uuid)) return;
+    if (!s || this.blocked.has(uuid)) return false;
     try {
       fs.mkdirSync(this.dir, { recursive: true });
       writeFileAtomic(this.file(uuid), JSON.stringify(toRecord(s)));
+      return true;
     } catch {
-      // 쓰기 실패해도 메모리 유지(다음 저장 때 다시)
+      return false; // 쓰기 실패해도 메모리 유지(다음 저장 때 다시)
     }
   }
 
@@ -99,9 +100,10 @@ export class ReadState {
     this.save(uuid);
   }
 
-  put(uuid: string, r: ReadRecord): void {
+  /** 통째로 바꾼다. 파일에 적었으면 true. */
+  put(uuid: string, r: ReadRecord): boolean {
     this.states.set(uuid, toState(r));
-    this.save(uuid);
+    return this.save(uuid);
   }
 
   record(uuid: string): ReadRecord | null {

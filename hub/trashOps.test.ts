@@ -64,7 +64,7 @@ test("서버 삭제: 소속 채널 로그 전부가 항목 1개로(빈 채널 �
   admin.close(); s.a.close(); s.b.close(); hub.stop();
 });
 
-test("계정 삭제: account.json·DM 로그는 휴지통, 인박스는 영구 삭제, 상대 역색인 정리", async () => {
+test("계정 삭제: account.json·DM 로그는 휴지통, 읽은 위치는 account.json 안으로, 상대 역색인 정리", async () => {
   const { hub, port, dataDir, token } = await startHub();
   const s = await seed(port);
   const admin = new Client(port); await admin.ready();
@@ -73,7 +73,8 @@ test("계정 삭제: account.json·DM 로그는 휴지통, 인박스는 영구 �
   assert.equal(m.kind, "account"); assert.equal(m.account.uuid, s.A); assert.equal(m.name, "A");
   assert.deepEqual(m.dms, [{ channelId: s.dm, peer: s.B, label: "A-B" }]);
   assert.deepEqual([...m.files].sort(), [`${s.dm}.jsonl`, "account.json"].sort());
-  assert.equal(fs.existsSync(path.join(dataDir, "notifications", `${s.A}.jsonl`)), false);
+  assert.equal(fs.existsSync(path.join(dataDir, "readstate", `${s.A}.json`)), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, "trash", m.id, "account.json"), "utf8")).read.v, 1);
   assert.deepEqual((await s.b.req("list_dms")).dms, []);
   admin.close(); s.a.close(); s.b.close(); hub.stop();
 });

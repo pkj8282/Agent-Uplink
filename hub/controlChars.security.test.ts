@@ -223,7 +223,7 @@ test("RT39: 기록 폭주 — 1200건을 보내도 스냅샷 100건·파일 1000
   a.close(); admin.close(); h.stop();
 });
 
-test("디스크 출처: 로그·받은편지함 본문도 정리(줄바꿈 유지)·기록, Hub를 다시 시작해도 같은 기록이 늘지 않는다", async () => {
+test("디스크 출처: 로그 본문도 정리(줄바꿈 유지)·기록, Hub를 다시 시작해도 같은 기록이 늘지 않는다", async () => {
   const dataDir = tempDir("uplink-rt-disk-");
   for (const d of ["accounts", "servers", "notifications"]) fs.mkdirSync(path.join(dataDir, d), { recursive: true });
   fs.writeFileSync(path.join(dataDir, "accounts", `${U1}.json`), JSON.stringify({ uuid: U1, name: "A", createdAt: 1, dm: {}, inboxCursor: 0 }));
@@ -242,8 +242,7 @@ test("디스크 출처: 로그·받은편지함 본문도 정리(줄바꿈 유�
     return n;
   };
   const first = await diskCount();
-  assert.ok(first >= 2, String(first)); // 로그 본문 + 받은편지함 본문
-  // 두 번째 시작에서는 받은편지함이 이미 소비됐을 수 있다 — 같은 기록이 다시 늘지 않는지만 본다
+  assert.ok(first >= 1, String(first));
   assert.equal(await diskCount(), first);
 });
 

@@ -11,7 +11,8 @@ import { secureDataDir, SecureDeps } from "./secure.js";
 import { newNonce, isNonce, clientProof, hubProof, proofEquals } from "../shared/auth.js";
 import { ChannelStore } from "./channels.js";
 import { AccountStore } from "./accounts.js";
-import { InboxStore, publicItem, type StoredInboxItem } from "./inbox.js";
+import { ReadState, type Mark } from "./readState.js";
+import { LEGACY_DIR, legacyUnread, retireLegacy } from "./legacyInbox.js";
 import { DmStore } from "./dm.js";
 import { ServerStore } from "./servers.js";
 import { MembershipStore } from "./memberships.js";
@@ -41,8 +42,7 @@ import {
   NAME_MAX,
   Channel,
   InboxItem,
-  MessageOrigin,
-  QuarantineSnapshot,
+  Message,
   Request,
   Response,
 } from "../shared/protocol.js";
@@ -95,9 +95,6 @@ interface ConnState {
 // Hub가 받는 요청 프레임 상한(정상 요청은 수 KB, 메시지 본문 상한 64K자 ≈ 최대 192KB).
 export const MAX_REQUEST_FRAME = 1024 * 1024;
 
-// 계정 인박스가 이 수를 넘으면 소비분을 압축한다(무한 증가 방지, 재작성 빈도 억제).
-const INBOX_COMPACT_THRESHOLD = 1000;
-
 export class Hub {
   protected opts: HubOptions;
   protected config!: Config;
@@ -106,7 +103,8 @@ export class Hub {
   protected accounts!: AccountStore;
   /** 유니코드 스테가노그래피 감독 기록(v2.1.2) — 스토어보다 먼저 만든다. */
   protected security!: SecurityLog;
-  protected inbox!: InboxStore;
+  /** 계정별 읽은 위치(v3.2) — 글은 채널 기록에만 있다. */
+  protected readState!: ReadState;
   protected dm!: DmStore;
   protected servers!: ServerStore;
   /** 서버 참가자 종합 리스트(v3.1.1) — 계정·서버와 따로 된 저장소. */
@@ -197,7 +195,10 @@ export class Hub {
     const guard = this.security.guard;
     this.channels = new ChannelStore({ dir: this.opts.dataDir, guard });
     this.accounts = new AccountStore({ dir: this.opts.dataDir, guard });
-    this.inbox = new InboxStore({ dir: this.opts.dataDir, guard });
+    this.readState = new ReadState({
+      dir: this.opts.dataDir,
+      onCorrupt: (uuid) => process.stderr.write(`${this.msg("log_readstate_reset", { file: path.join(this.opts.dataDir, "readstate", `${uuid}.json`) })}\n`),
+    });
     this.dm = new DmStore({ dir: this.opts.dataDir, guard });
     this.servers = new ServerStore({ dir: this.opts.dataDir, guard });
     this.memberships = new MembershipStore({ dataDir: this.opts.dataDir });
@@ -214,7 +215,8 @@ export class Hub {
       accounts: this.accounts,
       channels: this.channels,
       guard: this.security.guard,
-      deliver: (ch, msg, skip) => this.fanout(ch, msg.from, msg.fromName, msg.text, msg.ts, msg.origin, skip),
+      deliver: (ch, msg) => this.notify(ch, msg),
+      markAllRead: (channelId) => this.markAllRead(channelId),
       ...(this.opts.connBackoffMs ? { backoffMs: this.opts.connBackoffMs } : {}),
       ...(this.opts.storageApiBase ? { storageApiBase: this.opts.storageApiBase } : {}),
       ...(this.opts.supabaseInsecureForTest ? { supabaseInsecureForTest: true } : {}),
@@ -227,7 +229,7 @@ export class Hub {
     this.trash = new TrashStore({ dir: this.opts.dataDir });
     this.trashOps = new TrashOps({
       dataDir: this.opts.dataDir, servers: this.servers, dm: this.dm, accounts: this.accounts,
-      channels: this.channels, inbox: this.inbox, trash: this.trash,
+      channels: this.channels, readState: this.readState, startReading: (uuid) => this.startReading(uuid), trash: this.trash,
       maxChannelsPerServer: () => this.config.maxChannelsPerServer,
       lang: () => this.lang(),
       comms: () => this.conn.trashDeps(),
@@ -254,12 +256,11 @@ export class Hub {
     if (this.memberships.fresh) this.seedMemberships();
     // 이전 버전 삭제·크래시로 남은 로그를 휴지통으로(손상된 서버 인덱스면 서버 쪽은 건너뜀 — 손으로 되살릴 여지)
     this.trashOps.sweepOrphans({ servers: !this.servers.sweepBlocked, dm: true });
-    // 압축으로 비워진 받은편지함도 번호가 커서 밑으로 돌아가지 않게(이전부터 있던 문제, 3.1.2에서 고침)
-    for (const a of this.accounts.list()) this.inbox.raiseSeq(a.uuid, this.accounts.get(a.uuid)?.inboxCursor ?? 0);
-    // 받은편지함 격리(2026-11-20): 로컬 채널을 다 올린 뒤 한 번 훑고, 이후 채널이 빠지고 들어오는 순간 격리·해제한다.
-    this.quarantineStartupScan();
-    this.channels.onUnregister = (ch) => this.quarantineChannel(ch);
-    this.channels.onRegister = (ch) => this.releaseChannel(ch);
+    // 정리로 비워진 채널 기록의 번호가 이미 읽은 위치 밑으로 돌아가지 않게
+    for (const ch of this.channels.all()) this.raiseSeqFloor(ch);
+    this.migrateLegacyInbox();
+    for (const uuid of this.accounts.allUuids()) if (!this.readState.has(uuid)) this.startReading(uuid);
+    this.channels.onRegister = (ch) => this.channelAppeared(ch);
     this.security.finishStartupScan();
     this.setConnStatusSource(this.conn);
   }
@@ -779,6 +780,7 @@ export class Hub {
           }
         }
         const acc = this.accounts.getOrCreate(req.uuid, loginName, area);
+        if (!this.readState.has(acc.uuid)) this.startReading(acc.uuid);
         if (!existingAcc && area === "connection") this.conn.accountsChanged();
         // 다른 계정으로 전환: 이전 계정으로 걸어 둔 wait를 빈 결과로 끝낸다.
         // (남겨 두면 이전 계정 앞 메시지가 이 연결로 새거나, 새 주인이 받지 못하고 유실된다.)
@@ -907,7 +909,10 @@ export class Hub {
           return;
         }
         // changed: 새로 참가했거나(join) 빠졌으면(leave) true — 이미 그 상태면 false(오류 아님)
-        reply({ ok: true, changed: req.op === "join_server" ? this.memberships.join(id, uuid) : this.memberships.leave(id, uuid) });
+        const changed = req.op === "join_server" ? this.memberships.join(id, uuid) : this.memberships.leave(id, uuid);
+        if (changed && req.op === "join_server") this.startServer(id, uuid);
+        else if (changed) this.readState.leave(uuid, id, [...this.serverEnds(id).map(([c]) => c), ...this.trashChannelIds(id)]);
+        reply({ ok: true, changed });
         return;
       }
 
@@ -1071,7 +1076,7 @@ export class Hub {
         }
         const msg = this.channels.append(ch.id, uuid, name, text);
         reply({ ok: true, seq: msg.seq });
-        this.fanout(ch, msg.from, name, text, msg.ts);
+        this.notify(ch, msg);
         if (ch.area === "connection") this.conn.onLocalMessage(ch, msg);
         return;
       }
@@ -1162,7 +1167,6 @@ export class Hub {
           memberships: this.memberships.all(), // 서버 참가자 종합 리스트(서버 관점 현재 참가자, v3.1.1)
           membershipHistory: this.memberships.history(), // 서버 관점 참가 전적
           membershipAccounts: this.memberships.accountsView(), // 참가자 관점(계정 → 서버)
-          quarantine: this.quarantineSnapshot(), // 받은편지함 격리(2026-11-20)
           // 손상 원본을 백업하지 못해 이번 실행 동안 저장을 멈춘 색인(데이터 폴더 기준, v3 Minor ①).
           saveBlocked: [...([[this.dm, "dm"], [this.servers, "servers"]] as const).filter(([s]) => s.saveBlocked).map(([, sub]) => `${sub}/index.json`), ...(this.memberships.saveBlocked ? ["memberships.json"] : [])],
         });
@@ -1176,7 +1180,11 @@ export class Hub {
         const spaceIds = new Set(this.conn.space1Status().filter((sp) => sp.role === "member").map((sp) => sp.spaceId));
         try { for (const d of fs.readdirSync(path.join(this.opts.dataDir, "connection", "spaces1"))) spaceIds.add(d); } catch { /* 없음 */ }
         const real = [...this.servers.listServers().map((s) => s.id), ...[...spaceIds].map((id) => `s1:${id}`)];
-        reply({ ok: true, ...this.memberships.sync({ servers: real, accounts: this.accounts.allUuids() }) });
+        const before = this.memberships.all();
+        const report = this.memberships.sync({ servers: real, accounts: this.accounts.allUuids() });
+        // 새로 참가 처리된 계정은 지금부터(옛 글이 쏟아지지 않게)
+        for (const [s, l] of Object.entries(this.memberships.all())) for (const u of l) if (!before[s]?.includes(u)) this.startServer(s, u);
+        reply({ ok: true, ...report });
         return;
       }
 
@@ -1261,37 +1269,12 @@ export class Hub {
 
       case "admin_empty_trash": {
         if (!adminAuth()) return;
+        const gone = this.trashChannelIds();
         const removed = this.trash.empty();
-        this.dropGoneQuarantine(); // 되살릴 길이 없어진 격리 항목은 버린다
-        reply({ ok: true, removed });
-        return;
-      }
-
-      case "admin_quarantine_delete": {
-        if (!adminAuth()) return;
-        const q = req as { all?: unknown; items?: unknown };
-        if (q.all === true) {
-          let removed = 0;
-          const users = new Set<string>();
-          for (const s of this.qIndex.values()) for (const u of s) users.add(u);
-          for (const u of users) removed += this.dropQuarantined(u, () => true);
-          reply({ ok: true, removed });
-          return;
-        }
-        const items = q.items;
-        if (!Array.isArray(items) || items.length === 0 || items.length > 1000
-          || !items.every((x) => x && typeof x === "object" && typeof (x as { account?: unknown }).account === "string" && Number.isSafeInteger((x as { seq?: unknown }).seq))) {
-          reply(this.err("quarantine_target_invalid", "quarantine_target_invalid"));
-          return;
-        }
-        const byAccount = new Map<string, Set<number>>();
-        for (const x of items as { account: string; seq: number }[]) {
-          let s = byAccount.get(x.account);
-          if (!s) { s = new Set(); byAccount.set(x.account, s); }
-          s.add(x.seq);
-        }
-        let removed = 0;
-        for (const [u, seqs] of byAccount) removed += this.dropQuarantined(u, (it) => seqs.has(it.seq));
+        // 되살릴 길이 없어진 채널의 읽은 위치도 지운다
+        for (const id of this.trashChannelIds()) gone.delete(id);
+        for (const id of this.channels.ids()) gone.delete(id);
+        this.readState.forget(gone);
         reply({ ok: true, removed });
         return;
       }
@@ -1366,221 +1349,153 @@ export class Hub {
     reply({ ok: true, proof: hubProof(this.clientKey, hubNonce, q.nonce) });
   }
 
-  /**
-   * 계정 인박스에서 커서 이후를 상한까지 꺼낸다. AI에게 줄 때만 거르고, 커서·표시는 원본(격리 포함) 기준(2026-11-20).
-   * - 격리 항목은 건너뛰고 커서는 그 앞에서 멈춘다(해제되면 원래 순서로 나오게). 그 뒤에서 처리한 항목에는 delivered.
-   * - 참가제(v3.1.1): 참가하지 않은 서버 채널 항목은 확실히 버린다(업그레이드 전에 들어온 것·나간 뒤 남은 것).
-   * - 채널을 못 찾으면: 확실히 지워진 이 PC 채널은 버리고, 아니면 격리(check_missing — 마지막 안전장치).
-   */
+  // ───── 받기: 읽은 위치(v3.2) ─────
+  /** 지금 이 계정이 볼 수 있는 채널인가: DM은 두 사람, 참가제 서버는 참가자, 통신 채널은 연결 계정, 로비는 모두. */
+  private canSee(ch: Channel, uuid: string): boolean {
+    if (ch.members) return ch.members.includes(uuid);
+    if (ch.serverId) return this.memberships.isMember(ch.serverId, uuid);
+    return ch.area !== "connection" || this.accounts.get(uuid)?.area === "connection";
+  }
+
+  /** 안 읽은 글을 상한까지 시간순으로 꺼내고 그만큼 읽은 위치를 옮긴다. 한 채널 안에서는 시계와 상관없이 번호 순서. */
   private drain(uuid: string): InboxItem[] {
-    const acc = this.accounts.get(uuid);
-    if (!acc) return []; // 삭제된 계정(끊기기 전 잔여 호출 등)에서도 크래시하지 않는다
+    if (!this.accounts.get(uuid)) return []; // 삭제된 계정(끊기기 전 잔여 호출 등)에서도 크래시하지 않는다
     const max = this.config.inboxMaxBatch;
-    const out: StoredInboxItem[] = [];
-    let cursor = acc.inboxCursor; // 앞에서부터 빈틈없이 처리된 곳까지
-    let scan = cursor;
-    let blocked = false; // 이 앞에 격리 항목이 있어 커서가 멈춤
-    let dirty = false;
-    let trashIds: Set<string> | null = null;
-    const done = (it: StoredInboxItem) => {
-      if (!blocked) cursor = it.seq;
-      else { it.delivered = true; dirty = true; }
-    };
-    outer: while (out.length < max) {
-      const items = this.inbox.since(uuid, scan, max);
-      if (!items.length) break;
-      for (const it of items) {
-        if (out.length >= max) break outer;
-        scan = it.seq;
-        if (it.delivered) { if (!blocked) cursor = it.seq; continue; }
-        if (it.quarantined) { blocked = true; continue; }
-        const ch = this.channels.getChannel(it.channelId);
-        if (ch) {
-          if (!ch.serverId || this.memberships.isMember(ch.serverId, uuid)) out.push(it);
-          done(it);
-          continue;
+    const moved = new Map<string, number>();
+    const heads: { ch: Channel; buf: Message[]; i: number; last: number }[] = [];
+    // 내 글은 건너뛰며 위치만 옮기고, 다음에 줄 글을 buf[i]에 놓는다. 더 없으면 false.
+    const settle = (h: (typeof heads)[number]): boolean => {
+      for (;;) {
+        if (h.i >= h.buf.length) {
+          h.buf = this.channels.since(h.ch.id, h.last, max);
+          h.i = 0;
+          if (!h.buf.length) return false;
         }
-        trashIds ??= this.trashChannelIds();
-        if (this.channelGone(it.channelId, acc.area, trashIds)) { done(it); continue; }
-        it.quarantined = { reason: "check_missing", at: Date.now() };
-        this.qIndexAdd(it.channelId, uuid);
-        blocked = true;
-        dirty = true;
+        const m = h.buf[h.i];
+        if (m.from !== uuid && !this.conn.isOwnEcho(h.ch.id, m.from, uuid)) return true;
+        h.i++;
+        h.last = m.seq;
+        moved.set(h.ch.id, m.seq);
       }
+    };
+    for (const ch of this.channels.all()) {
+      if (!this.canSee(ch, uuid)) continue;
+      const mark = this.readState.mark(uuid, ch.id);
+      const last = typeof mark === "number" ? mark : this.channels.seqBefore(ch.id, mark?.fromTs ?? this.readState.since(uuid, ch.serverId));
+      if (typeof mark !== "number") moved.set(ch.id, last); // 시각을 번호로 굳힌다
+      const h = { ch, buf: [] as Message[], i: 0, last };
+      if (this.channels.lastSeq(ch.id) > last && settle(h)) heads.push(h);
     }
-    if (dirty) this.inbox.save(uuid);
-    if (cursor !== acc.inboxCursor) this.accounts.setInboxCursor(uuid, cursor);
-    // 소비분이 많이 쌓였을 때만 압축해 인박스 무한 증가를 막는다(재작성은 드물게). 격리 항목은 남는다.
-    if (this.inbox.size(uuid) > INBOX_COMPACT_THRESHOLD) this.inbox.compact(uuid, cursor);
-    return out.map(publicItem);
+    const out: InboxItem[] = [];
+    while (out.length < max && heads.length) {
+      let k = 0;
+      for (let j = 1; j < heads.length; j++) if (heads[j].buf[heads[j].i].ts < heads[k].buf[heads[k].i].ts) k = j;
+      const h = heads[k];
+      const m = h.buf[h.i++];
+      h.last = m.seq;
+      moved.set(h.ch.id, m.seq);
+      out.push({
+        seq: m.seq, ts: m.ts, channelId: h.ch.id, channelKind: h.ch.kind, channelLabel: h.ch.label,
+        from: m.from, fromName: m.fromName, text: m.text, ...(m.origin ? { origin: m.origin } : {}),
+      });
+      if (!settle(h)) heads.splice(k, 1);
+    }
+    this.readState.advance(uuid, moved);
+    return out;
   }
 
-  // ───── 받은편지함 격리(2026-11-20) ─────
-  /** 격리 항목이 있는 채널 → 계정들(해제할 곳을 바로 찾기 위한 메모리 색인, 시작 때 다시 만든다). */
-  private qIndex = new Map<string, Set<string>>();
-
-  private qIndexAdd(channelId: string, uuid: string): void {
-    let s = this.qIndex.get(channelId);
-    if (!s) { s = new Set(); this.qIndex.set(channelId, s); }
-    s.add(uuid);
+  /** 볼 수 있는 채널들의 지금 끝. */
+  private visibleEnds(uuid: string): [string, number][] {
+    return this.channels.all().filter((ch) => this.canSee(ch, uuid)).map((ch) => [ch.id, this.channels.lastSeq(ch.id)]);
   }
 
-  /**
-   * "확실히 지워짐" 판정의 근거: 되살릴 수 있는 채널 id(휴지통) + 색인을 믿을 수 있는가.
-   * 서버·DM 색인이 손상돼 채널을 올리지 못했으면(고아 정리도 멈춤 — 백업으로 되살릴 여지) 아무것도 지워졌다고 보지 않는다.
-   */
-  private trashChannelIds(): Set<string> & { untrusted?: true } {
-    const ids: Set<string> & { untrusted?: true } = new Set<string>();
-    if (this.servers.sweepBlocked || this.dm.corrupt) ids.untrusted = true;
+  private serverEnds(serverId: string): [string, number][] {
+    return this.channels.all().filter((ch) => ch.serverId === serverId).map((ch) => [ch.id, this.channels.lastSeq(ch.id)]);
+  }
+
+  /** 새 계정(또는 위치 기록을 잃은 계정): 지금부터. */
+  private startReading(uuid: string): void {
+    this.readState.init(uuid, Date.now(), this.visibleEnds(uuid));
+  }
+
+  /** 서버에 새로 참가: 그 서버는 지금부터. */
+  private startServer(serverId: string, uuid: string): void {
+    this.readState.join(uuid, serverId, Date.now(), this.serverEnds(serverId));
+  }
+
+  private markAllRead(channelId: string): void {
+    const ch = this.channels.getChannel(channelId);
+    if (!ch) return;
+    for (const uuid of this.accounts.allUuids()) if (this.canSee(ch, uuid)) this.readState.advance(uuid, new Map([[ch.id, this.channels.lastSeq(ch.id)]]));
+  }
+
+  /** 거울(r:·m.)의 번호는 상대가 정하므로 건드리지 않는다. */
+  private raiseSeqFloor(ch: Channel): void {
+    if (!/^(r:|m\.)/.test(ch.id)) this.channels.raiseSeq(ch.id, this.readState.maxSeq(ch.id));
+  }
+
+  /** 채널이 목록에 들어옴(새로 만듦·복원·연결 복구). */
+  private channelAppeared(ch: Channel): void {
+    this.raiseSeqFloor(ch);
+    if (this.channels.lastSeq(ch.id) === 0) {
+      // 빈 채널은 첫 글부터 — 시각이 아니라 번호로 적어 둬야 그 사이 시계가 뒤로 가도 놓치지 않는다
+      for (const uuid of this.accounts.allUuids()) {
+        if (this.canSee(ch, uuid) && this.readState.mark(uuid, ch.id) === undefined) this.readState.advance(uuid, new Map([[ch.id, 0]]));
+      }
+      return;
+    }
+    // 안 읽은 글이 있을 수 있으니 깨운다 — 지금 진행 중인 일(서버 복원은 채널을 올린 다음 참가자 명단을 되돌림)이 끝난 뒤에.
+    setImmediate(() => { if (!this.stopped) for (const uuid of [...this.waiters.keys()]) this.wake(uuid); });
+  }
+
+  /** 휴지통에 있는(되살릴 수 있는) 채널 id. 서버를 주면 그 서버 것만. */
+  private trashChannelIds(serverId?: string): Set<string> {
+    const ids = new Set<string>();
     for (const t of this.trash.list()) {
       const m = this.trash.readMeta(t.id);
-      if (!m) continue;
-      for (const c of m.channels ?? []) ids.add(c.id);
-      if (m.dm) ids.add(m.dm.channelId);
-      for (const d of m.dms ?? []) ids.add(d.channelId);
+      if (serverId !== undefined && m?.serverId !== serverId) continue;
+      for (const c of m?.channels ?? []) ids.add(c.id);
+      if (m?.dm) ids.add(m.dm.channelId);
+      for (const d of m?.dms ?? []) ids.add(d.channelId);
     }
     return ids;
   }
 
-  /**
-   * 목록에 없는 채널이 확실히 지워졌는가: 이 PC 채널(앞 표시 없는 id) + 로컬 계정 + 휴지통에도 없음.
-   * 다른 PC 쪽(r:·m.<출처>.·s1:<공간>:)과 연결 영역 계정은 다시 붙을 수 있으니 확실하지 않다.
-   */
-  private channelGone(channelId: string, area: "connection" | undefined, trashIds: Set<string> & { untrusted?: true }): boolean {
-    if (trashIds.untrusted) return false;
-    if (/^(r:|m\.|s1:)/.test(channelId)) return false;
-    if (area === "connection") return false;
-    return !trashIds.has(channelId);
-  }
-
-  /** 채널이 목록에서 빠짐: 모든 계정의 그 채널 안 읽은 항목을 격리(참가 안 한 계정 것은 버림). */
-  private quarantineChannel(ch: Channel): void {
+  /** 3.1.2 이하의 받은편지함 사본을 읽은 위치로 한 번 바꾼다. 폴더 이름을 바꿔야 끝난 것 — 중간에 꺼지면 다음 시작 때 처음부터 다시. */
+  private migrateLegacyInbox(): void {
+    if (!fs.existsSync(path.join(this.opts.dataDir, LEGACY_DIR))) return;
+    // 휴지통에 든 채널이 어느 서버 것이고 그때 누가 참가자였는지 — 참가 안 한 서버의 남은 사본은 옮기지 않는다
+    const trashed = new Map<string, (uuid: string) => boolean>();
+    for (const t of this.trash.list()) {
+      const m = this.trash.readMeta(t.id);
+      if (!m?.channels || m.area === "connection") continue;
+      const was = m.kind === "server" ? (u: string) => !m.memberships || m.memberships.includes(u) : (u: string) => this.memberships.isMember(m.serverId!, u);
+      for (const c of m.channels) trashed.set(c.id, was);
+    }
+    const allowed = (id: string, uuid: string): boolean => {
+      const ch = this.channels.getChannel(id);
+      if (ch) return this.canSee(ch, uuid);
+      const space = /^(s1:[^:]+):/.exec(id);
+      if (space) return this.memberships.isMember(space[1], uuid);
+      return trashed.get(id)?.(uuid) ?? true;
+    };
+    let failed: unknown = null;
     const now = Date.now();
     for (const uuid of this.accounts.allUuids()) {
-      const acc = this.accounts.get(uuid);
-      if (!acc) continue;
-      let changed = false;
-      for (const it of this.inbox.since(uuid, acc.inboxCursor, Number.MAX_SAFE_INTEGER)) {
-        if (it.channelId !== ch.id || it.delivered || it.quarantined) continue;
-        if (ch.serverId && !this.memberships.isMember(ch.serverId, uuid)) it.delivered = true;
-        else { it.quarantined = { reason: "channel_removed", at: now }; this.qIndexAdd(ch.id, uuid); }
-        changed = true;
+      const channels = new Map<string, Mark>(this.visibleEnds(uuid));
+      try {
+        for (const [id, ts] of legacyUnread(this.opts.dataDir, uuid, this.accounts.get(uuid)?.inboxCursor ?? 0)) if (allowed(id, uuid)) channels.set(id, { fromTs: ts });
+      } catch (e) {
+        failed = e;
       }
-      if (changed) this.inbox.save(uuid);
+      if (!this.readState.put(uuid, { v: 1, start: now, joined: {}, channels: Object.fromEntries(channels) })) failed ??= new Error("write failed");
     }
-  }
-
-  /** 채널이 목록에 들어옴: 그 채널의 격리를 풀고(원래 자리 그대로) 기다리는 세션을 깨운다. */
-  private releaseChannel(ch: Channel): void {
-    const users = this.qIndex.get(ch.id);
-    if (!users) return;
-    this.qIndex.delete(ch.id);
-    for (const uuid of users) {
-      const acc = this.accounts.get(uuid);
-      if (!acc) continue;
-      let changed = false;
-      for (const it of this.inbox.since(uuid, acc.inboxCursor, Number.MAX_SAFE_INTEGER)) {
-        if (it.channelId === ch.id && it.quarantined) { delete it.quarantined; changed = true; }
-      }
-      // 깨우기는 지금 진행 중인 일(예: 서버 복원 — 채널을 올린 다음 참가자 명단을 되돌림)이 끝난 뒤에.
-      // 바로 깨우면 명단이 돌아오기 전이라 참가 안 함으로 보고 버린다.
-      if (changed) { this.inbox.save(uuid); setImmediate(() => { if (!this.stopped) this.wake(uuid); }); }
+    try {
+      if (failed) throw failed;
+      retireLegacy(this.opts.dataDir);
+    } catch (e) {
+      process.stderr.write(`${this.msg("log_legacy_inbox_defer", { detail: (e as Error).message })}\n`);
     }
-  }
-
-  /**
-   * 시작 때 한 번(모든 로컬 채널 등록 뒤): 목록에 없는 채널 항목을 확실함에 따라 버리거나 격리하고,
-   * 이미 격리된 것은 채널이 돌아왔으면 풀고, 확실히 지워졌으면 버린다. 색인도 여기서 만든다.
-   */
-  private quarantineStartupScan(): void {
-    const trashIds = this.trashChannelIds();
-    const now = Date.now();
-    for (const uuid of this.accounts.allUuids()) {
-      const acc = this.accounts.get(uuid);
-      if (!acc) continue;
-      let changed = false;
-      for (const it of this.inbox.since(uuid, acc.inboxCursor, Number.MAX_SAFE_INTEGER)) {
-        if (it.delivered) continue;
-        if (this.channels.getChannel(it.channelId)) {
-          if (it.quarantined) { delete it.quarantined; changed = true; }
-          continue;
-        }
-        if (this.channelGone(it.channelId, acc.area, trashIds)) {
-          delete it.quarantined;
-          it.delivered = true;
-          changed = true;
-          continue;
-        }
-        if (!it.quarantined) { it.quarantined = { reason: "startup_missing", at: now }; changed = true; }
-        this.qIndexAdd(it.channelId, uuid);
-      }
-      if (changed) this.inbox.save(uuid);
-    }
-  }
-
-  /** 휴지통을 비운 뒤: 되살릴 길이 없어진 격리 항목을 버린다. */
-  private dropGoneQuarantine(): void {
-    const trashIds = this.trashChannelIds();
-    for (const [channelId, users] of [...this.qIndex]) {
-      for (const uuid of [...users]) {
-        const acc = this.accounts.get(uuid);
-        if (!acc || !this.channelGone(channelId, acc.area, trashIds)) continue;
-        this.dropQuarantined(uuid, (it) => it.channelId === channelId);
-      }
-    }
-  }
-
-  /** 계정의 격리 항목 중 맞는 것을 버린다(전달된 것과 같게 — 압축 때 사라짐). 버린 개수. */
-  private dropQuarantined(uuid: string, match: (it: StoredInboxItem) => boolean): number {
-    const acc = this.accounts.get(uuid);
-    if (!acc) return 0;
-    let n = 0;
-    for (const it of this.inbox.since(uuid, acc.inboxCursor, Number.MAX_SAFE_INTEGER)) {
-      if (!it.quarantined || !match(it)) continue;
-      delete it.quarantined;
-      it.delivered = true;
-      n++;
-    }
-    if (n) {
-      this.inbox.save(uuid);
-      this.rebuildQIndexFor(uuid);
-    }
-    return n;
-  }
-
-  private rebuildQIndexFor(uuid: string): void {
-    for (const [cid, users] of this.qIndex) { users.delete(uuid); if (!users.size) this.qIndex.delete(cid); }
-    const acc = this.accounts.get(uuid);
-    if (!acc) return;
-    for (const it of this.inbox.since(uuid, acc.inboxCursor, Number.MAX_SAFE_INTEGER)) if (it.quarantined) this.qIndexAdd(it.channelId, uuid);
-  }
-
-  /** 관리 앱용: 계정별 격리 항목(순서 유지)과 용량. 격리가 없는 계정은 싣지 않는다. */
-  private quarantineSnapshot(): QuarantineSnapshot {
-    const users = new Set<string>();
-    for (const s of this.qIndex.values()) for (const u of s) users.add(u);
-    const accounts: QuarantineSnapshot["accounts"] = [];
-    let totalBytes = 0, totalCount = 0;
-    for (const uuid of [...users].sort()) {
-      const acc = this.accounts.get(uuid);
-      if (!acc) continue;
-      const items: QuarantineSnapshot["accounts"][number]["items"] = [];
-      let bytes = 0;
-      for (const it of this.inbox.since(uuid, acc.inboxCursor, Number.MAX_SAFE_INTEGER)) {
-        if (!it.quarantined) continue;
-        const b = Buffer.byteLength(JSON.stringify(it));
-        bytes += b;
-        items.push({
-          seq: it.seq, ts: it.ts, channelId: it.channelId, channelKind: it.channelKind, channelLabel: it.channelLabel,
-          fromName: it.fromName, preview: it.text.slice(0, 200), reason: it.quarantined.reason, at: it.quarantined.at, bytes: b,
-        });
-      }
-      if (!items.length) continue;
-      accounts.push({ account: uuid, name: acc.name, count: items.length, bytes, items });
-      totalBytes += bytes;
-      totalCount += items.length;
-    }
-    return { totalCount, totalBytes, accounts };
   }
 
   /** peer를 UUID(우선) 또는 유일한 이름으로 해석한다. */
@@ -1660,28 +1575,10 @@ export class Hub {
     this.memberships.seed(map);
   }
 
-  /** 채널 메시지를 수신 대상 계정들의 인박스에 append하고, 대기자를 깨운다. */
-  protected fanout(ch: Channel, from: string, fromName: string, text: string, ts: number, origin?: MessageOrigin, skipUuid?: string): void {
-    // 참가제 서버 채널(v3.1.1)은 그 서버 참가자만, 로비는 전체, DM은 두 사람
-    const recipients = ch.members ?? (ch.serverId ? this.memberships.membersOf(ch.serverId) : this.accounts.allUuids());
-    for (const uuid of recipients) {
-      if (uuid === from || uuid === skipUuid) continue;
-      if (ch.serverId && !this.accounts.get(uuid)) continue; // 참가자 리스트에 남은 없는 계정(손으로 고친 파일 등)에는 인박스를 만들지 않는다
-      // 통신 채널(v3.0)은 연결 계정에게만 전달한다.
-      if (ch.area === "connection" && this.accounts.get(uuid)?.area !== "connection") continue;
-      this.inbox.append(uuid, {
-        ts,
-        channelId: ch.id,
-        channelKind: ch.kind,
-        channelLabel: ch.label,
-        from,
-        fromName,
-        text,
-        ...(origin ? { origin } : {}),
-      });
-      this.wake(uuid);
-    }
-    this.pushSse(ch.label, { ts, channelId: ch.id, from, fromName, text });
+  /** 채널 기록에 새 글이 들어간 뒤: 기다리는 세션(볼 수 있고 안 읽은 글이 있는 계정만 실제로 깨어난다)과 뷰어에 알린다. */
+  protected notify(ch: Channel, msg: Message): void {
+    for (const uuid of [...this.waiters.keys()]) if (this.canSee(ch, uuid)) this.wake(uuid);
+    this.pushSse(ch.label, { ts: msg.ts, channelId: ch.id, from: msg.from, fromName: msg.fromName, text: msg.text });
   }
 
   private addWaiter(uuid: string, w: Waiter): void {

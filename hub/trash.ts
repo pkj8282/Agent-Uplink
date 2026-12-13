@@ -7,6 +7,7 @@ import { writeFileAtomic } from "./fsutil.js";
 import { TrashItemInfo } from "../shared/protocol.js";
 import { isSafeAccountId, isUuid } from "./ids.js";
 import { escapeControls } from "../shared/controlChars.js";
+import { parseReadRecord, type ReadRecord } from "./readState.js";
 
 export type TrashKind = "channel" | "server" | "account" | "orphan" | "dm";
 export type TrashState = "deleting" | "done" | "restoring";
@@ -103,16 +104,18 @@ function escapeMeta(m: TrashMeta): TrashMeta {
 }
 
 /** account.json이 복원에 쓸 수 있는 모양인가. */
-export function parseAccountRecord(raw: string | null): { uuid: string; name: string; createdAt: number; description?: string } | null {
+export function parseAccountRecord(raw: string | null): { uuid: string; name: string; createdAt: number; description?: string; read?: ReadRecord } | null {
   if (raw === null) return null;
   try {
-    const r = JSON.parse(raw) as { uuid?: unknown; name?: unknown; createdAt?: unknown; description?: unknown };
+    const r = JSON.parse(raw) as { uuid?: unknown; name?: unknown; createdAt?: unknown; description?: unknown; read?: unknown };
     if (!isSafeAccountId(r.uuid) || !isStr(r.name) || typeof r.createdAt !== "number") return null;
     if (r.description !== undefined && !isStr(r.description)) return null;
+    const read = parseReadRecord(r.read); // 없거나(3.1.2 이하) 이상하면 되살릴 때 지금부터
     // 휴지통 입구(v2.1.2): 복원으로 계정에 들어갈 값이라 이스케이프한다.
     return {
       uuid: r.uuid, name: escapeControls(r.name), createdAt: r.createdAt,
       ...(r.description ? { description: escapeControls(r.description) } : {}),
+      ...(read ? { read } : {}),
     };
   } catch {
     return null;

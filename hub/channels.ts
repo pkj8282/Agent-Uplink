@@ -35,10 +35,8 @@ export class ChannelStore {
     return this.pathOf(ch.kind, ch.id);
   }
 
-  /** 채널이 목록에 들어왔을 때(받은편지함 격리 해제, 2026-11-20). 처음 등록일 때만 부른다. */
+  /** 채널이 목록에 들어왔을 때(새로 만듦·복원·연결 복구). 처음 등록일 때만 부른다. */
   onRegister: ((ch: Channel) => void) | null = null;
-  /** 채널이 목록에서 빠졌을 때(받은편지함 격리). 빠지기 직전의 채널 정보를 준다. */
-  onUnregister: ((ch: Channel) => void) | null = null;
 
   /** file: 로그 파일을 직접 정할 때(v3.0 통신 채널 — connection/ 아래). */
   register(ch: Channel, file?: string): void {
@@ -164,6 +162,11 @@ export class ChannelStore {
     return this.entries.get(channelId)?.file;
   }
 
+  /** 등록된 채널 전부. */
+  all(): Channel[] {
+    return [...this.entries.values()].map((e) => e.channel);
+  }
+
   /** 등록된 채널 ID 목록. */
   ids(): string[] {
     return [...this.entries.keys()];
@@ -240,10 +243,6 @@ export class ChannelStore {
 
   /** 채널 메타·인메모리 로그를 제거한다(라우팅 불가). 로그 파일은 휴지통 이동(trashOps)이 맡는다. */
   unregister(channelId: string): boolean {
-    const ch = this.entries.get(channelId)?.channel;
-    if (!ch) return false;
-    this.entries.delete(channelId);
-    this.onUnregister?.(ch);
-    return true;
+    return this.entries.delete(channelId);
   }
 }

@@ -313,7 +313,7 @@ test("not_joined_hint_mentions_restart: 참가 안내는 옛 세션(도구 없�
   } finally { s.t.hub.stop(); }
 });
 
-test("fanout_skips_unknown_accounts: 리스트에 없는 계정이 섞여 있어도 받은편지함 파일을 만들지 않는다", async () => {
+test("fanout_skips_unknown_accounts: 리스트에 없는 계정이 섞여 있어도 읽은 위치 파일을 만들지 않는다", async () => {
   const s = await twoServers();
   try {
     const adm = await admin(s.t);
@@ -325,7 +325,7 @@ test("fanout_skips_unknown_accounts: 리스트에 없는 계정이 섞여 있어
     const t2 = await startTestHub({ dataDir: s.t.dataDir });
     const a2 = await login(t2.port, "a");
     await a2.req("send", { channelId: s.ca, text: "유령에게 가면 안 됨" });
-    assert.equal(fs.existsSync(path.join(s.t.dataDir, "notifications", "ghost-account.jsonl")), false);
+    assert.equal(fs.existsSync(path.join(s.t.dataDir, "readstate", "ghost-account.json")), false);
     a2.close();
     t2.hub.stop();
   } catch (e) { s.t.hub.stop(); throw e; }

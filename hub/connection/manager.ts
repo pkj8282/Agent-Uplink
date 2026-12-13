@@ -38,8 +38,10 @@ export interface ManagerDeps {
   accounts: AccountStore;
   channels: ChannelStore;
   guard: Guard;
-  /** 로컬 인박스로 전달(Hub.fanout). skipUuid = 보낸 로컬 계정(자기 메아리 제외). */
-  deliver(ch: Channel, msg: Message, skipUuid?: string): void;
+  /** 채널 기록에 새 글이 들어간 뒤 Hub에 알린다(기다리는 세션 깨우기). 돌아온 내 글인지는 isOwnEcho가 읽을 때 가린다. */
+  deliver(ch: Channel, msg: Message): void;
+  /** 그 채널의 지금 글을 모두 읽은 것으로(백업에서 되살린 지난 대화). */
+  markAllRead(channelId: string): void;
   backoffMs?: number[];
   /** 시험 전용: 저장소 API 주소. */
   storageApiBase?: string;
@@ -164,7 +166,7 @@ export class ConnectionManager implements ConnStatusSource {
     return scanBackups(backend, key);
   }
 
-  /** 백업 하나를 새 통신 서버로 되살린다. 되살린 메시지는 인박스로 보내지 않는다(지난 대화). */
+  /** 백업 하나를 새 통신 서버로 되살린다. 되살린 메시지는 읽은 것으로 둔다(지난 대화). */
   async restore(cfg: StorageConfig, token: string, recoveryKey: string, target: { spaceId: string; hubId: string }, serverName: string):
     Promise<{ serverId: string; channelCount: number; messageCount: number; breaks: number[]; bad: { path: string; code: string }[]; head: "ok" | "behind" | "missing" }> {
     const key = this.restoreKey(recoveryKey);
@@ -191,6 +193,7 @@ export class ConnectionManager implements ConnStatusSource {
         });
         if (msg) messages++;
       }
+      this.deps.markAllRead(chId); // 지난 대화 — 새 글로 알리지 않는다
     });
     this.log("storage_restored", { channels: r.channels.length, messages, breaks: r.breaks.length, bad: r.bad.length });
     if (r.hubKey && r.lastIndex >= 0) {
@@ -870,8 +873,20 @@ export class ConnectionManager implements ConnStatusSource {
       origin: { scope: "remote", spaceName: st.space.spaceName, hubUser },
     });
     if (!msg) return;
-    const mine = `${st.space.memberId}:`;
-    this.deps.deliver(ch, msg, x.from.startsWith(mine) ? x.from.slice(mine.length) : undefined);
+    this.deps.deliver(ch, msg);
+  }
+
+  /** 다른 PC를 거쳐 돌아온 이 Hub 계정의 글인가(방식 2 거울 r:… = `<내 구성원 id>:<계정>`, 방식 3 거울 m.… = `<출처>/<진입 서버>/<계정>`). */
+  isOwnEcho(channelId: string, from: string, uuid: string): boolean {
+    if (channelId.startsWith(REMOTE_PREFIX)) {
+      const st = this.spaces.get(channelId.slice(REMOTE_PREFIX.length).split(":", 1)[0]);
+      return !!st && from === `${st.space.memberId}:${uuid}`;
+    }
+    if (channelId.startsWith("m.") && this.store.serverConfig()) {
+      const parts = from.split("/");
+      return parts.length >= 3 && parts.slice(2).join("/") === uuid && parts[1] === this.meshSelf().spaceId;
+    }
+    return false;
   }
 
   /** 연결 계정이 원격 채널(r:…)에 보낸다 — 저장은 서버의 메아리 이벤트가 맡는다. */
@@ -1014,10 +1029,7 @@ export class ConnectionManager implements ConnStatusSource {
       guard: (s, field, keep) => this.g(s, "mesh", field, keep),
       log: (c, d) => this.log(c, d ?? {}),
       deliver: (ch, msg) => {
-        // 내 Hub에서 중계로 쓴 메시지가 돌아오면 보낸 계정에게는 메아리를 주지 않는다(from = 출처/진입서버/계정)
-        const parts = msg.from.split("/");
-        const skip = parts.length >= 3 && parts[1] === this.meshSelf().spaceId ? parts.slice(2).join("/") : undefined;
-        this.deps.deliver(ch, msg, skip);
+        this.deps.deliver(ch, msg);
         if (this.sharedChannel(ch.id)) this.broadcast(this.msgEvent(msg));
       },
       policy: gov,

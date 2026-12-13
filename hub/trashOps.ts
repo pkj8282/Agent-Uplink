@@ -7,7 +7,7 @@ import { ServerStore } from "./servers.js";
 import type { MembershipStore } from "./memberships.js";
 import { DmStore } from "./dm.js";
 import { AccountStore } from "./accounts.js";
-import { InboxStore } from "./inbox.js";
+import type { ReadState } from "./readState.js";
 import { TrashStore, TrashMeta, isTrashId, isUuidLogName, parseAccountRecord } from "./trash.js";
 import { uniqueName } from "./names.js";
 import { NameConflict, RestoreReport } from "../shared/protocol.js";
@@ -29,7 +29,9 @@ export interface TrashDeps {
   dm: DmStore;
   accounts: AccountStore;
   channels: ChannelStore;
-  inbox: InboxStore;
+  readState: ReadState;
+  /** 위치 기록이 없는 계정을 지금부터로 시작한다(Hub). */
+  startReading: (uuid: string) => void;
   trash: TrashStore;
   maxChannelsPerServer: () => number;
   /** 콘솔 안내 언어. */
@@ -244,7 +246,7 @@ export class TrashOps {
   }
 
   private finishDelete(meta: TrashMeta): void {
-    const { trash, channels, dm, accounts, inbox } = this.d;
+    const { trash, channels, dm, accounts, readState } = this.d;
     switch (meta.kind) {
       case "channel":
       case "server": {
@@ -266,7 +268,7 @@ export class TrashOps {
         const a = accounts.get(uuid);
         if (a && !meta.files.includes("account.json")) {
           trash.writeFile(meta.id, "account.json", JSON.stringify({
-            uuid: a.uuid, name: a.name, createdAt: a.createdAt, description: a.description ?? "",
+            uuid: a.uuid, name: a.name, createdAt: a.createdAt, description: a.description ?? "", read: readState.record(uuid) ?? undefined,
           }, null, 2));
           meta.files.push("account.json");
           trash.writeMeta(meta); // 계정 원본을 먼저 확보(복원 근거)
@@ -277,7 +279,7 @@ export class TrashOps {
           dm.remove(d.channelId);
           accounts.removeDm(d.peer, uuid);
         }
-        inbox.remove(uuid);
+        readState.remove(uuid);
         accounts.remove(uuid);
         break;
       }
@@ -433,7 +435,9 @@ export class TrashOps {
       // 그러지 않으면 아래 setDm이 이름 없는 유령 계정을 만든다.
       if (!accounts.get(uuid)) {
         const rec = parseAccountRecord(trash.readFile(meta.id, "account.json"));
-        accounts.restore(rec && rec.uuid === uuid ? rec : { uuid, name: meta.name, createdAt: meta.deletedAt });
+        const ok = rec && rec.uuid === uuid ? rec : null;
+        accounts.restore(ok ?? { uuid, name: meta.name, createdAt: meta.deletedAt });
+        if (ok?.read) this.d.readState.put(uuid, ok.read); // 안 읽은 곳부터 이어서(v3.2)
       }
       // 계정을 되살리면 지울 때 빠진 서버에 다시 넣는다 — 그 사이 지워진 서버(리스트에 줄이 없음)는 빼고
       if (meta.memberships && this.d.memberships) {
@@ -457,6 +461,7 @@ export class TrashOps {
         report.dmsRestored++;
       }
       report.dmsLeft = left.length;
+      if (!this.d.readState.has(uuid)) this.d.startReading(uuid); // 참가·DM을 되돌린 뒤라 그 채널들도 지금 끝부터
       if (left.length === 0) {
         trash.remove(meta.id);
         report.itemRemoved = true;
