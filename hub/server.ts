@@ -1305,10 +1305,11 @@ export class Hub {
       case "admin_empty_trash": {
         if (!adminAuth()) return;
         const gone = this.trashChannelIds();
-        const wikiGone = this.trashWikiNodes();
+        const wikiGone = this.trashWiki();
         const removed = this.trash.empty();
-        const left = new Set(this.trashWikiNodes());
-        this.wiki.dropHistory(wikiGone.filter((u) => !left.has(u)));
+        const left = new Set(this.trashWiki().flatMap((w) => [w.uuid, ...w.nodes]));
+        this.wiki.dropHistory(wikiGone.flatMap((w) => w.nodes).filter((u) => !left.has(u)));
+        for (const w of wikiGone) if (w.owner && !left.has(w.uuid)) this.wiki.dropEntryHistory(w.owner, w.uuid);
         // 되살릴 길이 없어진 채널의 읽은 위치도 지운다
         for (const id of this.trashChannelIds()) gone.delete(id);
         for (const id of this.channels.ids()) gone.delete(id);
@@ -1500,9 +1501,9 @@ export class Hub {
     }
   }
 
-  /** 휴지통에 있는 Wiki 요소·아공간. */
-  private trashWikiNodes(): string[] {
-    return this.trash.list().flatMap((t) => (t.kind === "wiki" ? this.trash.readMeta(t.id)?.wiki?.nodes ?? [] : []));
+  /** 휴지통에 있는 Wiki 글·요소·아공간. */
+  private trashWiki(): { uuid: string; nodes: string[]; owner?: string }[] {
+    return this.trash.list().flatMap((t) => (t.kind === "wiki" ? this.trash.readMeta(t.id)?.wiki ?? [] : []));
   }
 
   /** 휴지통에 있는(되살릴 수 있는) 채널 id. 서버를 주면 그 서버 것만. */

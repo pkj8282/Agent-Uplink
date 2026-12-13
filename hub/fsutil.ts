@@ -48,16 +48,24 @@ export function backupCorrupt(file: string, now: number = Date.now()): string | 
   }
 }
 
-/** 다른 프로그램(백신·백업 도구)이 잠시 잡고 있는 파일을 위해 짧게 재시도하는 rename. */
-export function renameWithRetry(src: string, dest: string): void {
+/** 다른 프로그램(백신·백업 도구·편집기)이 잠시 잡고 있을 때의 오류인가. */
+export function isBusy(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
+/** 잠시 잡힌 파일을 위해 짧게 재시도한다. 계속 안 되면 마지막 오류를 던진다. */
+export function retryBusy<T>(fn: () => T): T {
   for (let i = 0; ; i++) {
     try {
-      fs.renameSync(src, dest);
-      return;
+      return fn();
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (i >= 4 || (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES")) throw e;
+      if (i >= 4 || !isBusy(e)) throw e;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
     }
   }
+}
+
+export function renameWithRetry(src: string, dest: string): void {
+  retryBusy(() => fs.renameSync(src, dest));
 }

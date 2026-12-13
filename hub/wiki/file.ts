@@ -41,6 +41,14 @@ export function parseNode(text: string): WikiNode | null {
   const contents: unknown[] = [];
   let i = 1;
   while (i < lines.length && !lines[i].startsWith("<!-- uplink:")) i++;
+  // 사람이 눈에 보이는 제목·설명을 고치거나 덧붙였으면 그것을 따른다(안 읽고 지나치면 다음 쓰기 때 사라진다)
+  const seen = lines.slice(1, i).map((l) => l.trim()).filter(Boolean);
+  if (seen[0]?.startsWith("# ")) {
+    const title = oneLine(seen.shift()!.slice(2));
+    if (title && isStr(head.title) && title !== oneLine(head.title)) head.title = title;
+  }
+  const summary = oneLine(seen.join(" "));
+  if (summary && isStr(head.summary) && summary !== oneLine(head.summary)) head.summary = summary;
   while (i < lines.length) {
     if (!lines[i].startsWith(CONTENT)) return null;
     const meta = json(lines[i], CONTENT);
@@ -48,7 +56,10 @@ export function parseNode(text: string): WikiNode | null {
     let j = i + 1;
     while (j < lines.length && !lines[j].startsWith("<!-- uplink:")) j++;
     const body = lines.slice(i + 1, j);
-    if (body[0] === `## ${oneLine(String(meta.title))}`) body.shift();
+    if (body[0]?.startsWith("## ")) {
+      const title = oneLine(body.shift()!.slice(3));
+      if (title && isStr(meta.title) && title !== oneLine(meta.title)) meta.title = title;
+    }
     if (body.at(-1) === "") body.pop(); // 글 사이의 빈 줄(쓸 때 하나 붙인 것)
     contents.push({ ...meta, body: body.map(unescapeLine).join("\n") });
     i = j;

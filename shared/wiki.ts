@@ -47,12 +47,14 @@ export type WikiNode = WikiSpace | WikiItem;
 export interface WikiPlace { axis: number; name?: string; value: number; label?: string }
 /** links = 다른 칸에 있는 글을 가리키는 바로가기(글 수에는 넣지 않는다). */
 export interface WikiCount { items: number; contents: number; confirmed: number; links?: number }
-export interface WikiLink { uuid: string; title: string; confirmed: boolean; place: WikiPlace[]; in: { uuid: string; title: string; place: WikiPlace[] } }
+/** 글이 있는 곳. space = 아공간 자신의 글(약속). */
+export interface WikiHome { uuid: string; title: string; place: WikiPlace[]; space?: true }
+export interface WikiLink { uuid: string; title: string; confirmed: boolean; place: WikiPlace[]; in: WikiHome }
 export interface WikiContentInfo { uuid: string; rev: number; title: string; confirmed: boolean; body?: string }
 export interface WikiNear { axis: number; name?: string; items: { uuid: string; title: string; value: number; label?: string }[]; more: number; empty: { value: number; label?: string }[]; emptyMore: number }
 export interface WikiPart {
   uuid: string; rev: number; title: string; body: string; byName: string; at: number; confirmed?: { how: string; byName: string; at: number };
-  in: { uuid: string; title: string; place: WikiPlace[] };
+  in: WikiHome;
   also?: WikiPlace[][];
 }
 export type WikiReply =
@@ -64,7 +66,8 @@ export type WikiReply =
     items: ({ uuid: string; title: string; summary: string; place: WikiPlace[] } & Omit<WikiCount, "items">)[];
     groups?: ({ place: WikiPlace[] } & WikiCount)[];
   }
-  | { type: "item"; uuid: string; rev: number; title: string; summary: string; place: WikiPlace[]; space: { uuid: string; title: string }; contents: WikiContentInfo[]; links: WikiLink[]; near: WikiNear[] }
-  | { type: "search"; words: number; total: number; hits: { uuid: string; title: string; confirmed: boolean; matched: number; snippet: string; in: { uuid: string; title: string; place: WikiPlace[] }; space: string }[] }
-  | { type: "read"; parts: WikiPart[]; missing: string[]; rest: string[] }
+  | { type: "item"; uuid: string; rev: number; title: string; summary: string; place: WikiPlace[]; space: { uuid: string; title: string }; contents: WikiContentInfo[]; links: WikiLink[]; near: WikiNear[]; nearMore: number }
+  | { type: "search"; words: number; total: number; hits: { uuid: string; title: string; confirmed: boolean; matched: number; snippet: string; in: WikiHome; space: string }[] }
+  /** before = 옛 글이 더 있음: history로 이 rev보다 앞의 것을 이어서 읽는다. */
+  | { type: "read"; parts: WikiPart[]; missing: string[]; rest: string[]; before?: number }
   | { type: "done"; what: "space" | "axes" | "content" | "item" | "edited" | "deleted"; uuid: string; rev?: number; title: string; place?: WikiPlace[]; item?: { uuid: string; title: string }; confirmed?: boolean; also?: WikiPlace[][] };

@@ -84,6 +84,7 @@ export const HUB_MESSAGES = defineCatalog({
     wiki_unknown_value: (p: { axis: string; value: string; known: string }) =>
       `'${p.axis}' 축에 '${p.value}'이(가) 없습니다. 있는 값: ${p.known}. 같은 뜻이면 그 이름을 쓰고, 정말 새 값이면 wiki_add의 newValues에 이름과 뜻을 적으세요.`,
     wiki_note_required: "newValues에는 axis, name, note(그 값의 뜻 한 줄)를 모두 적어야 합니다.",
+    wiki_number_axis: (p: { axis: string }) => `'${p.axis}' 축은 큰 번호를 이미 쓰고 있어 이름을 붙일 수 없습니다. 번호로 쓰거나 새 축을 만드세요.`,
     wiki_where_invalid: "where는 {축: 값 또는 [값, …]}, group은 [축, …] 모양이어야 합니다.",
     wiki_where_needs_space: "축으로 좁히려면 space(아공간 UUID)도 필요합니다.",
     wiki_also_invalid: (p: { max: number }) => `also는 바로가기를 둘 칸(좌표)들의 배열이고 ${p.max}개까지입니다.`,
@@ -97,6 +98,8 @@ export const HUB_MESSAGES = defineCatalog({
     wiki_rev_conflict: (p: { rev: number }) => `rev가 맞지 않습니다(지금 ${p.rev}). 그 사이 다른 세션이 고쳤을 수 있으니 다시 읽고 합쳐서 고치세요.`,
     wiki_nothing_to_edit: "바꿀 것을 적지 않았습니다.",
     wiki_edit_mismatch: "글은 title·body·confirmed·also(아공간 자신의 글은 also 없음), 요소는 title·summary·at, 아공간은 title·summary·view만 고칠 수 있습니다.",
+    wiki_busy: (p: { file: string }) => `다른 프로그램이 Wiki 파일을 잡고 있어 쓰지 않았습니다. 잠시 뒤 다시 하세요: ${p.file}`,
+    wiki_item_full: (p: { max: number }) => `이 요소가 너무 커집니다(파일 ${p.max}MB까지). 다른 칸에 나눠 쓰세요.`,
     wiki_file_broken: (p: { file: string }) => `Wiki 파일을 읽을 수 없어 덮어쓰지 않았습니다: ${p.file}`,
     // 콘솔(stderr)
     log_trash_defer: (p: { id: string; detail: string }) => `휴지통 항목 ${p.id} 복구를 미룹니다: ${p.detail}`,
@@ -212,6 +215,7 @@ export const HUB_MESSAGES = defineCatalog({
     wiki_unknown_value: (p: { axis: string; value: string; known: string }) =>
       `Axis '${p.axis}' has no value '${p.value}'. Values: ${p.known}. Use the existing name if it means the same; if it really is new, give its name and meaning in newValues of wiki_add.`,
     wiki_note_required: "newValues needs axis, name, and note (one line saying what the value means).",
+    wiki_number_axis: (p: { axis: string }) => `Axis '${p.axis}' already uses large numbers, so its values cannot be named. Use numbers, or add a new axis.`,
     wiki_where_invalid: "where must look like {axis: value or [value, …]} and group like [axis, …].",
     wiki_where_needs_space: "To narrow by axis, also give space (the subspace UUID).",
     wiki_also_invalid: (p: { max: number }) => `also must be an array of cells (coordinates) for shortcuts, at most ${p.max}.`,
@@ -225,6 +229,8 @@ export const HUB_MESSAGES = defineCatalog({
     wiki_rev_conflict: (p: { rev: number }) => `rev does not match (now ${p.rev}). Another session may have edited it, so read it again, merge, and retry.`,
     wiki_nothing_to_edit: "Nothing to change was given.",
     wiki_edit_mismatch: "Entries take title, body, confirmed, also (not for a subspace's own entries); elements take title, summary, at; subspaces take title, summary, view only.",
+    wiki_busy: (p: { file: string }) => `Another program is holding the wiki file, so nothing was written. Try again shortly: ${p.file}`,
+    wiki_item_full: (p: { max: number }) => `This element would become too large (files up to ${p.max} MB). Split it across other cells.`,
     wiki_file_broken: (p: { file: string }) => `The wiki file cannot be read, so it was not overwritten: ${p.file}`,
     log_trash_defer: (p: { id: string; detail: string }) => `Postponing recovery of trash item ${p.id}: ${p.detail}`,
     log_orphan_defer: (p: { name: string; detail: string }) => `Postponing cleanup of orphan log ${p.name}: ${p.detail}`,

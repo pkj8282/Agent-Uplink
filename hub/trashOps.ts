@@ -8,7 +8,7 @@ import type { MembershipStore } from "./memberships.js";
 import { DmStore } from "./dm.js";
 import { AccountStore } from "./accounts.js";
 import type { ReadState } from "./readState.js";
-import { WikiError, type WikiStore } from "./wiki/store.js";
+import { WikiError, type WikiBox, type WikiStore } from "./wiki/store.js";
 import { TrashStore, TrashMeta, isTrashId, isUuidLogName, parseAccountRecord } from "./trash.js";
 import { uniqueName } from "./names.js";
 import { NameConflict, RestoreReport } from "../shared/protocol.js";
@@ -181,11 +181,19 @@ export class TrashOps {
     const box = this.d.wiki.pack(uuid);
     if (!box) return false;
     const nodes = box.level === "content" ? [] : box.level === "item" ? [uuid] : [uuid, ...box.items.map((i) => i.uuid)];
-    const meta = this.d.trash.create("wiki", { deletedBy: by, name: box.level === "content" ? box.content.title : box.node.title, wiki: { uuid, nodes } });
+    const meta = this.d.trash.create("wiki", { deletedBy: by, name: box.level === "content" ? box.content.title : box.node.title, wiki: { uuid, nodes, ...(box.level === "content" ? { owner: box.node } : {}) } });
     this.d.trash.writeFile(meta.id, "wiki.json", JSON.stringify(box)); // 내용을 먼저 확보한 뒤에만 원래 파일을 지운다
     meta.files.push("wiki.json");
     this.d.trash.writeMeta(meta);
-    this.finishDelete(meta);
+    try {
+      this.finishDelete(meta);
+    } catch (e) {
+      // 일부만 지워졌으면 되돌리고 없던 일로 한다 — 그대로 두면 다음 시작 때 이어 지우면서 그 사이 쓴 글까지 지운다.
+      // 되돌리기도 실패하면 항목을 남긴다(finishDelete가 이어 할 때 지금 내용을 다시 담는다).
+      this.d.wiki.unpack(box);
+      this.d.trash.remove(meta.id);
+      throw e;
+    }
     return true;
   }
 
@@ -264,6 +272,20 @@ export class TrashOps {
     }
   }
 
+  /** 끊겼다 이어서 지울 때: 그 사이 쓴 글이 있을 수 있으니 지금 내용을 다시 담는다. 이미 지워진 요소는 전에 담은 것을 지킨다. */
+  private repackWiki(meta: TrashMeta): void {
+    const now = this.d.wiki.pack(meta.wiki!.uuid);
+    if (!now) return; // 다 지워졌다
+    if (now.level === "space") {
+      const old = JSON.parse(this.d.trash.readFile(meta.id, "wiki.json") ?? "null") as WikiBox | null;
+      const have = new Set(now.items.map((i) => i.uuid));
+      if (old?.level === "space") now.items.push(...old.items.filter((i) => !have.has(i.uuid)));
+      meta.wiki!.nodes = [now.node.uuid, ...now.items.map((i) => i.uuid)];
+    }
+    this.d.trash.writeFile(meta.id, "wiki.json", JSON.stringify(now));
+    this.d.trash.writeMeta(meta);
+  }
+
   private finishDelete(meta: TrashMeta): void {
     const { trash, channels, dm, accounts, readState } = this.d;
     switch (meta.kind) {
@@ -316,6 +338,7 @@ export class TrashOps {
           trash.remove(meta.id); // 내용을 담기 전에 꺼졌다 — 원래 파일이 그대로이므로 빈 항목만 치운다
           return;
         }
+        this.repackWiki(meta);
         this.d.wiki.drop(meta.wiki!.uuid);
         break;
       case "orphan": {

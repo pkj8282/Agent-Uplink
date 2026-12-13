@@ -26,7 +26,6 @@ const keyOf = (at: readonly number[]): string => trim(at).join(",");
 const valueAt = (at: readonly number[], axis: number): number => at[axis] ?? 0;
 
 export interface Group<T> { at: number[]; items: T[] }
-export interface Neighbors<T> { axis: number; items: T[]; empty: number[] }
 
 export class Cube<T extends { uuid: string; at: Coord }> {
   private cells = new Map<string, T>(); // 좌표 → 요소(한 번에 찾기)
@@ -94,19 +93,19 @@ export class Cube<T extends { uuid: string; at: Coord }> {
     });
   }
 
-  /** 축마다 그 축의 값만 다른 칸들. values[축] = 살펴볼 값들. */
-  neighbors(at: readonly number[], values: readonly (readonly number[])[]): Neighbors<T>[] {
-    return values.slice(0, this.n).map((list, axis) => {
-      const items: T[] = [], empty: number[] = [];
-      const cell = Array.from({ length: Math.max(at.length, axis + 1) }, (_, k) => valueAt(at, k));
-      for (const v of list) {
-        if (v === valueAt(at, axis)) continue;
-        cell[axis] = v;
-        const found = this.get(cell);
-        if (found) items.push(found);
-        else empty.push(v);
+  /** 한 축의 값만 다른 요소들: 축 번호 → 요소(그 축의 번호 순서). 칸이 아니라 요소를 훑으므로 축이 수천 개여도 느려지지 않는다. */
+  neighbors(at: readonly number[]): Map<number, T[]> {
+    const out = new Map<number, T[]>();
+    for (const i of this.cells.values()) {
+      let axis = -1, diff = 0;
+      for (let k = 0; k < Math.max(at.length, i.at.length) && diff < 2; k++) {
+        if (valueAt(at, k) === valueAt(i.at, k)) continue;
+        diff++;
+        axis = k;
       }
-      return { axis, items, empty };
-    });
+      if (diff === 1) out.set(axis, [...(out.get(axis) ?? []), i]);
+    }
+    for (const [axis, list] of out) list.sort((a, b) => valueAt(a.at, axis) - valueAt(b.at, axis));
+    return out;
   }
 }

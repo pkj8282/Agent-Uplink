@@ -29,7 +29,7 @@ export interface TrashMeta {
   /** kind=dm: 지운 DM 하나(v2.1.2, 관리 앱). */
   dm?: { channelId: string; members: [string, string]; label: string };
   /** kind=wiki: 지운 글·요소·아공간의 UUID(v3.3). 내용은 wiki.json. nodes = 같이 지워진 요소·아공간(옛 글 기록 정리용). */
-  wiki?: { uuid: string; nodes: string[] };
+  wiki?: { uuid: string; nodes: string[]; /** 글 하나일 때: 있던 요소·아공간. */ owner?: string };
   plan?: { serverName?: string; channelNames?: Record<string, string> };
   files: string[];
   /** channel·server만: 통신 서버·채널(Connection Communications)에서 지운 항목(v3.0). */
@@ -87,7 +87,8 @@ function validShape(m: TrashMeta): boolean {
       return !!m.dm && isUuid(m.dm.channelId) && isStr(m.dm.label) && Array.isArray(m.dm.members)
         && m.dm.members.length === 2 && m.dm.members.every(isSafeAccountId) && m.dm.members[0] !== m.dm.members[1];
     case "wiki":
-      return !!m.wiki && isUuid(m.wiki.uuid) && Array.isArray(m.wiki.nodes) && m.wiki.nodes.every(isUuid);
+      return !!m.wiki && isUuid(m.wiki.uuid) && Array.isArray(m.wiki.nodes) && m.wiki.nodes.every(isUuid)
+        && (m.wiki.owner === undefined || isUuid(m.wiki.owner));
     case "orphan": {
       const [sub, file, extra] = m.name.split("/");
       return (sub === "servers" || sub === "dm") && isStr(file) && UUID_LOG_RE.test(file) && extra === undefined;

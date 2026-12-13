@@ -169,6 +169,9 @@ export const wikiScript = (lang: Lang): string => `
       l.append(e); return l;
     };
     const axesList = s.axes.map((a, i) => [i, axisName(a, i)]);
+    const numbered = new Map(); // axes without names: offer the numbers in use
+    for (let i = 0; i < Math.min(n, 12); i++) if (!s.axes[i].values.length) numbered.set(i, (await groups(uuid, [i], {})).map((g) => [g.place[0].value, String(g.place[0].value)]));
+    if (my !== ticket) return;
 
     async function draw() {
       const where = {}; for (const k of Object.keys(v.where)) where[k] = [v.where[k]];
@@ -198,7 +201,7 @@ export const wikiScript = (lang: Lang): string => `
         pick.append(picker(WT.row, v.row, axesList, (x) => { if (x === v.col) v.col = v.row; v.row = x; }), picker(WT.col, v.col, [[-1, WT.no_col], ...axesList], (x) => { if (x === v.row) v.row = v.col < 0 ? (x ? 0 : 1) % n : v.col; v.col = x === v.row ? -1 : x; }));
         s.axes.forEach((a, i) => {
           if (i === v.row || i === v.col) return;
-          pick.append(picker(axisName(a, i), v.where[i] === undefined ? -1 : v.where[i], [[-1, WT.all], ...a.values.map((_, x) => [x, valueName(a, x)]), ...(v.where[i] !== undefined && v.where[i] >= a.values.length ? [[v.where[i], String(v.where[i])]] : [])], (x) => { if (x < 0) delete v.where[i]; else v.where[i] = x; }));
+          pick.append(picker(axisName(a, i), v.where[i] === undefined ? -1 : v.where[i], [[-1, WT.all], ...(numbered.get(i) || a.values.map((_, x) => [x, valueName(a, x)]))], (x) => { if (x < 0) delete v.where[i]; else v.where[i] = x; }));
         });
         table.append(pick, h("p", "dim", WT.pick_cell));
         const at = new Map(cells.map((g) => [g.place.map((p) => p.value).join(), g]));
@@ -261,8 +264,8 @@ export const wikiScript = (lang: Lang): string => `
     a.append(h("div", "text", p.body));
     if (p.also) { const d = h("div", "dim", WT.also + ": "); d.append(document.createTextNode(p.also.map((x) => "[" + placeText(x) + "]").join(" "))); a.append(d); }
     const b = act("link", WT.history, async () => {
-      const r = await ask("read", { ids: [p.uuid], history: true });
-      const old = r.parts.filter((x) => x.rev !== p.rev).reverse();
+      const old = [];
+      for (let before = p.rev; before !== undefined;) { const r = await ask("read", { ids: [p.uuid], history: true, before: before }); old.push(...r.parts); before = r.before; }
       const box = h("div"); if (!old.length) box.append(h("p", "dim", WT.history_none));
       for (const o of old) { const d = h("div", "old"); d.append(h("b", "", tt("history_rev", o.rev) + (o.title !== p.title ? " · " + o.title : "")), h("div", "dim", tt("by", o.byName, when(o.at))), h("div", "text", o.body)); box.append(d); }
       b.replaceWith(box);
@@ -307,7 +310,7 @@ export const wikiScript = (lang: Lang): string => `
     main.append(h("h2", "", tt("results", query, r.total)));
     if (!r.hits.length) main.append(h("p", "dim", WT.no_results));
     for (const x of r.hits) {
-      const b = act("open", undefined, () => go((x.space === x.in.title && !x.in.place.length ? "w/s/" : "w/i/") + x.in.uuid));
+      const b = act("open", undefined, () => go((x.in.space ? "w/s/" : "w/i/") + x.in.uuid));
       const t = h("b", "", x.title + " "); b.append(t, state(x.confirmed), h("span", "", x.space + " › " + x.in.title + (x.in.place.length ? " [" + placeText(x.in.place) + "]" : "")), h("span", "", x.snippet));
       main.append(b);
     }

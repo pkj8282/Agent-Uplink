@@ -1,5 +1,6 @@
 // Wiki 명령(v3.3). config.json의 wiki가 켜져 있을 때만 등록한다 — 안 쓰는 세션의 명령 목록(토큰)이 늘지 않게.
 // 명령 설명은 세션마다 통째로 읽히므로 짧게 쓴다. 도구·매개변수 이름은 언어와 무관하다.
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
@@ -27,21 +28,27 @@ const axisShort = (a: WikiAxis, i: number, lang: Lang) => {
   const v = a.values.slice(0, 8).map((x, n) => (x.name !== undefined ? T(x.name) : String(n)));
   return `${axisName(a, i, lang)}(${v.length ? v.join(", ") + (a.values.length > 8 ? ", …" : "") : tr(lang, "any_number")})`;
 };
+const AXES_MAX = 60, VALUES_MAX = 80;
 const axisLong = (a: WikiAxis, i: number, lang: Lang) =>
-  `${i} ${axisName(a, i, lang)}${a.note ? ` — ${T(a.note)}` : ""}: ${a.values.length ? a.values.map((x, n) => `${n} ${x.name !== undefined ? T(x.name) : ""}${x.note ? `(${T(x.note)})` : ""}`.trim()).join(", ") : tr(lang, "any_number")}`;
+  `${i} ${axisName(a, i, lang)}${a.note ? ` — ${T(a.note)}` : ""}: ${a.values.length ? a.values.slice(0, VALUES_MAX).map((x, n) => `${n} ${x.name !== undefined ? T(x.name) : ""}${x.note ? `(${T(x.note)})` : ""}`.trim()).join(", ") + (a.values.length > VALUES_MAX ? ` ${tr(lang, "near_more", { n: a.values.length - VALUES_MAX })}` : "") : tr(lang, "any_number")}`;
 
-/** Hub 응답 → AI가 읽는 글. 목록 양식은 사용자 설계(n: 제목, 간략 설명, UUID). */
-export function fmtWiki(r: WikiReply, lang: Lang): string {
+/**
+ * Hub 응답 → AI가 읽는 글. 목록 양식은 사용자 설계(n: 제목, 간략 설명, UUID).
+ * 본문은 그대로 나가므로, 본문 속에 다른 글이나 '확인됨' 줄을 흉내 낼 수 있다 → 진짜 머리줄에는 답마다 다른 표시(tag)를 붙이고 첫 줄에서 알려 준다.
+ */
+export function fmtWiki(r: WikiReply, lang: Lang, tag = randomBytes(3).toString("hex")): string {
   const m = (k: Key, p?: object) => tr(lang, k, p);
   const out: string[] = [];
   const links = (list: readonly WikiLink[], more: number, at: boolean) => {
     if (!list.length) return;
-    out.push("", `== ${m("links_head")} ==`);
+    out.push("", head(m("links_head")));
     for (const l of list) out.push(`→ ${T(l.title)}, ${l.uuid} (${m(l.confirmed ? "ok" : "not_ok")})${at ? ` ${place(l.place, lang)}` : ""} · ${m("link_home", { title: T(l.in.title), place: place(l.in.place, lang) })}`);
     if (more) out.push(m("near_more", { n: more }));
   };
   const tail = (n: number) => { if (n) out.push("", m("broken", { n })); };
-  if (r.type !== "done") out.push(m("notice"));
+  const bodies = r.type === "read" || r.type === "space";
+  if (r.type !== "done") out.push(m("notice") + (bodies ? ` ${m("tag_note", { tag })}` : ""));
+  const head = (text: string) => `== ${bodies ? `${tag} ` : ""}${text} ==`;
   switch (r.type) {
     case "spaces":
       if (!r.spaces.length) out.push(m("no_spaces"));
@@ -49,14 +56,15 @@ export function fmtWiki(r: WikiReply, lang: Lang): string {
       tail(r.problems);
       break;
     case "space": {
-      out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} (rev ${r.rev})`, "", `== ${m("promise_head")} ==`);
-      for (const c of r.promise) out.push(`${T(c.title)}, ${c.uuid} (rev ${c.rev})`, ...(c.body !== undefined ? [c.body] : []));
-      out.push("", `== ${m("axes_head")} ==`, ...r.axes.map((a, i) => axisLong(a, i, lang)), "");
+      out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} (rev ${r.rev})`, "", head(m("promise_head")));
+      for (const c of r.promise) out.push(`── ${tag} ${T(c.title)}, ${c.uuid} (rev ${c.rev})`, ...(c.body !== undefined ? [c.body] : []));
+      if (r.promise.some((c) => c.body === undefined)) out.push(`${tag} ${m("promise_long")}`);
+      out.push("", head(m("axes_head")), ...r.axes.slice(0, AXES_MAX).map((a, i) => axisLong(a, i, lang)), ...(r.axes.length > AXES_MAX ? [m("near_more", { n: r.axes.length - AXES_MAX })] : []), "");
       const shown = r.groups?.length ?? r.items.length;
-      if (r.groups) out.push(`== ${m("groups_head", { total: r.total })} ==`, ...r.groups.map((g) => `${place(g.place, lang)} ${m("count", g)}${g.links ? ` · ${m("link_count", { n: g.links })}` : ""}`));
+      if (r.groups) out.push(head(m("groups_head", { total: r.total })), ...r.groups.map((g) => `${place(g.place, lang)} ${m("count", g)}${g.links ? ` · ${m("link_count", { n: g.links })}` : ""}`));
       else if (!r.items.length) out.push(m("no_items"));
       else {
-        out.push(`== ${m("items_head", { from: r.offset + 1, to: r.offset + shown, total: r.total })} ==`);
+        out.push(head(m("items_head", { from: r.offset + 1, to: r.offset + shown, total: r.total })));
         r.items.forEach((x, i) => out.push(`${r.offset + i + 1}: ${T(x.title)}, ${T(x.summary)}, ${x.uuid} ${place(x.place, lang)} ${m("count_in", x)}${x.links ? ` · ${m("link_count", { n: x.links })}` : ""}`));
       }
       if (r.offset + shown < r.total) out.push(m("more_offset", { offset: r.offset + shown }));
@@ -65,11 +73,11 @@ export function fmtWiki(r: WikiReply, lang: Lang): string {
       break;
     }
     case "item": {
-      out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} ${place(r.place, lang)} (rev ${r.rev})`, m("in_space", { title: T(r.space.title), uuid: r.space.uuid }), "", `== ${m("contents_head")} ==`);
+      out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} ${place(r.place, lang)} (rev ${r.rev})`, m("in_space", { title: T(r.space.title), uuid: r.space.uuid }), "", head(m("contents_head")));
       r.contents.forEach((c, i) => out.push(`${i + 1}: ${T(c.title)}, ${c.uuid} (${m(c.confirmed ? "ok" : "not_ok")})`));
       links(r.links, 0, false);
       const near = r.near.filter((n) => n.items.length || n.empty.length);
-      if (near.length) out.push("", `== ${m("near_head")} ==`);
+      if (near.length) out.push("", head(m("near_head")));
       for (const n of near) {
         const name = n.name !== undefined ? T(n.name) : m("axis_no_name", { i: n.axis });
         const full = n.items.map((x) => `${T(x.label ?? String(x.value))} → ${T(x.title)}, ${x.uuid}`);
@@ -78,6 +86,7 @@ export function fmtWiki(r: WikiReply, lang: Lang): string {
         if (n.emptyMore) empty.push(m("near_more", { n: n.emptyMore }));
         out.push(`${name}: ${[...full, ...(empty.length ? [`${m("near_empty")}: ${empty.join(", ")}`] : [])].join(" | ")}`);
       }
+      if (r.nearMore) out.push(m("near_more", { n: r.nearMore }));
       break;
     }
     case "search":
@@ -87,11 +96,12 @@ export function fmtWiki(r: WikiReply, lang: Lang): string {
       break;
     case "read":
       for (const p of r.parts) {
-        out.push("", `── ${T(p.title)}, ${p.uuid} (rev ${p.rev}) · ${T(p.in.title)} ${place(p.in.place, lang)} · ${m("by", { name: T(p.byName), when: new Date(p.at).toLocaleString(localeOf(lang)) })}${p.also?.length ? ` · ${m("also_at", { places: p.also.map((x) => place(x, lang)).join(" ") })}` : ""}`);
-        out.push(p.confirmed ? m("confirmed_by", { how: T(p.confirmed.how), name: T(p.confirmed.byName) }) : m("not_ok"), p.body);
+        out.push("", `── ${tag} ${T(p.title)}, ${p.uuid} (rev ${p.rev}) · ${T(p.in.title)} ${place(p.in.place, lang)} · ${m("by", { name: T(p.byName), when: new Date(p.at).toLocaleString(localeOf(lang)) })}${p.also?.length ? ` · ${m("also_at", { places: p.also.map((x) => place(x, lang)).join(" ") })}` : ""}`);
+        out.push(`${tag} ${p.confirmed ? m("confirmed_by", { how: T(p.confirmed.how), name: T(p.confirmed.byName) }) : m("not_ok")}`, p.body);
       }
-      if (r.missing.length) out.push("", m("missing", { ids: r.missing.map(T).join(", ") }));
-      if (r.rest.length) out.push("", m("rest", { ids: r.rest.join(", ") }));
+      if (r.missing.length) out.push("", `${tag} ${m("missing", { ids: r.missing.map(T).join(", ") })}`);
+      if (r.rest.length) out.push("", `${tag} ${m("rest", { ids: r.rest.slice(0, WIKI_READ_IDS_MAX).join(", ") })}${r.rest.length > WIKI_READ_IDS_MAX ? ` ${m("near_more", { n: r.rest.length - WIKI_READ_IDS_MAX })}` : ""}`);
+      if (r.before !== undefined) out.push("", `${tag} ${m("rest_old", { rev: r.before })}`);
       break;
     case "done":
       out.push(`${m(`done_${r.what}` as Key)}: ${T(r.title)}, ${r.uuid}${r.rev !== undefined ? ` (rev ${r.rev})` : ""}${r.item ? ` · ${T(r.item.title)}, ${r.item.uuid}` : ""}${r.place?.length ? ` ${place(r.place, lang)}` : ""}${r.confirmed === undefined ? "" : ` · ${m(r.confirmed ? "ok" : "not_ok")}`}${r.also?.length ? ` · ${m("also_at", { places: r.also.map((x) => place(x, lang)).join(" ") })}` : ""}`);
@@ -142,7 +152,7 @@ export function registerWiki(server: McpServer, d: WikiToolDeps): void {
 
   server.registerTool("wiki_read", {
     description: t("d_read"), annotations: READ,
-    inputSchema: { ids: z.array(z.string().max(100)).min(1).max(WIKI_READ_IDS_MAX).describe(t("p_ids")), history: z.boolean().optional().describe(t("p_history")) },
+    inputSchema: { ids: z.array(z.string().max(100)).min(1).max(WIKI_READ_IDS_MAX).describe(t("p_ids")), history: z.boolean().optional().describe(t("p_history")), before: z.number().int().positive().optional().describe(t("p_before")) },
   }, run("wiki_read"));
 
   server.registerTool("wiki_add", {

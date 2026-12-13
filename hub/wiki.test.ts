@@ -157,7 +157,7 @@ test("고치기: 고침 번호가 다르면 거절, 옛 글은 history로, 확�
     assert.equal((await w(h.b, "wiki_edit", { uuid: c.uuid, rev: 2, confirmed: "직접 해 봄" })).confirmed, true);
     assert.equal((await w(h.b, "wiki_edit", { uuid: c.uuid, rev: 3, confirmed: null })).confirmed, false);
     const old = await w(h.b, "wiki_read", { ids: [c.uuid], history: true });
-    assert.deepEqual(old.parts.map((p: any) => [p.rev, p.body]), [[1, "본문"], [2, "둘째"], [3, "둘째"], [4, "둘째"]]);
+    assert.deepEqual(old.parts.map((p: any) => [p.rev, p.body]), [[4, "둘째"], [3, "둘째"], [2, "둘째"], [1, "본문"]]);
     const item = (await w(h.a, "wiki_explore", { uuid: c.in.uuid }));
     const moved = await w(h.a, "wiki_edit", { uuid: item.uuid, rev: item.rev, at: ["전투", "방법"], title: "새 제목" });
     assert.deepEqual(moved.place.map((p: any) => p.label), ["전투", "방법"]);
@@ -255,7 +255,7 @@ test("이름 없는 축: 번호만으로 쓰고, 아주 큰 번호에도 이웃 
     const t0 = performance.now();
     const i = await w(a, "wiki_explore", { uuid: s.items[0].uuid });
     assert.ok(performance.now() - t0 < 500);
-    assert.deepEqual(i.near.map((n: any) => n.items.map((x: any) => x.value)), [[5], [], []]);
+    assert.deepEqual(i.near.map((n: any) => n.items.map((x: any) => x.value)), [[5]]);
   } finally { h.stop(); }
 });
 
@@ -358,4 +358,121 @@ test("공격: 경로 같은 UUID·숨은 문자·엉뚱한 자료형·연결 계
     await fails(c, "wiki_local_only", "wiki_explore");
     c.close();
   } finally { p.A.hub.stop(); p.B.hub.stop(); }
+});
+
+// ───── 독립 리뷰에서 나온 경우 ─────
+test("I8 긴 약속: 제목만 본 것은 본 것이 아니다 — wiki_read로 읽어야 쓸 수 있다", async () => {
+  const h = await filled();
+  try {
+    await w(h.a, "wiki_add", { space: h.space, title: "긴 약속", body: "가".repeat(5000) });
+    const x = add(h.space, ["UI", "버그"], "글");
+    const view = await w(h.b, "wiki_explore", { uuid: h.space });
+    assert.equal(view.promise.every((p: any) => p.body === undefined), true);
+    await fails(h.b, "wiki_promise_first", "wiki_add", x);
+    await fails(h.b, "wiki_promise_first", "wiki_add", x);
+    await w(h.b, "wiki_read", { ids: [view.promise[0].uuid] });
+    await fails(h.b, "wiki_promise_first", "wiki_add", x);
+    await w(h.b, "wiki_read", { ids: [view.promise[1].uuid] });
+    await w(h.b, "wiki_add", x);
+  } finally { h.stop(); }
+});
+
+test("M3 축이 늘면 옛 좌표로 바로 못 쓰고 새 축을 먼저 본다", async () => {
+  const h = await filled();
+  try {
+    await w(h.b, "wiki_explore", { uuid: h.space });
+    await w(h.a, "wiki_space", { space: h.space, addAxes: [{ name: "날짜", values: ["1일"] }] });
+    const e = await fails(h.b, "wiki_promise_first", "wiki_add", add(h.space, ["UI", "버그"], "글"));
+    assert.equal(e.wiki.axes.length, 3);
+    await w(h.b, "wiki_add", add(h.space, ["UI", "버그"], "글"));
+  } finally { h.stop(); }
+});
+
+test("I9 번호만 쓰던 축에 이름을 붙여도 있던 번호의 뜻이 바뀌지 않는다", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const space = (await w(a, "wiki_space", { ...SPACE, axes: [{ name: "n" }] })).uuid;
+    await w(a, "wiki_add", add(space, [0], "영")); await w(a, "wiki_add", add(space, [5], "다섯"));
+    const r = await w(a, "wiki_add", { ...add(space, ["소리"], "새 글"), newValues: [{ axis: "n", name: "소리", note: "효과음" }] });
+    assert.equal(r.place[0].value, 6);
+    assert.equal((await w(a, "wiki_explore", { uuid: space, where: { n: 5 } })).total, 1);
+    await w(a, "wiki_add", { space, at: [5], title: "또", body: "x" });
+    await w(a, "wiki_add", add(space, [6], "x")); // 이름이 붙은 번호도 쓸 수 있다
+    const big = (await w(a, "wiki_space", { ...SPACE, axes: [{ name: "n" }] })).uuid;
+    await w(a, "wiki_add", add(big, [5_000_000], "멀리"));
+    await fails(a, "wiki_number_axis", "wiki_add", { ...add(big, ["소리"], "x"), newValues: [{ axis: "n", name: "소리", note: "y" }] });
+  } finally { h.stop(); }
+});
+
+test("I10 값 이름이 숫자면 번호가 아니라 이름으로 본다", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const space = (await w(a, "wiki_space", { ...SPACE, axes: [{ name: "장", values: ["1", "2", "3"] }] })).uuid;
+    for (const at of [[1], ["1"]]) assert.equal((await w(a, "wiki_add", add(space, at, "x"))).place[0].label, "1");
+    assert.equal((await w(a, "wiki_explore", { uuid: space, where: { 장: 1 } })).total, 1);
+  } finally { h.stop(); }
+});
+
+test("I12 옛 글이 길어도 최근 것부터 끝까지 이어서 읽을 수 있다", async () => {
+  const h = await filled();
+  try {
+    const [c] = (await w(h.a, "wiki_search", { query: "체력" })).hits;
+    for (let i = 1; i <= 5; i++) await w(h.a, "wiki_edit", { uuid: c.uuid, rev: i, body: `${i}`.repeat(25_000) });
+    const got: number[] = [];
+    for (let before: number | undefined; ;) { const r: any = await w(h.b, "wiki_read", { ids: [c.uuid], history: true, ...(before ? { before } : {}) }); got.push(...r.parts.map((p: any) => p.rev)); before = r.before; if (!before) break; }
+    assert.deepEqual(got, [6, 5, 4, 3, 2, 1]);
+  } finally { h.stop(); }
+});
+
+test("I13 축이 2만 개여도 Hub가 멈추지 않는다(제한 없음 규칙 유지)", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const space = (await w(a, "wiki_space", { ...SPACE, axes: Array.from({ length: 20_000 }, () => ({ values: ["a", "b"] })) })).uuid;
+    await w(a, "wiki_add", add(space, [0], "영")); await w(a, "wiki_add", add(space, [1], "하나"));
+    const id = (await w(a, "wiki_explore", { uuid: space })).items[0].uuid;
+    const t0 = performance.now();
+    const r = await w(a, "wiki_explore", { uuid: id });
+    assert.ok(performance.now() - t0 < 1500, `${performance.now() - t0}ms`);
+    assert.equal(r.near[0].items[0].title, "1");
+    assert.ok(r.near.length <= 30 && r.nearMore > 0);
+  } finally { h.stop(); }
+});
+
+test("M1 고침 번호가 어긋나면 지금 글을 같이 돌려준다", async () => {
+  const h = await filled();
+  try {
+    const [c] = (await w(h.a, "wiki_search", { query: "체력" })).hits;
+    await w(h.a, "wiki_edit", { uuid: c.uuid, rev: 1, body: "앞선 고침" });
+    const e = await fails(h.b, "wiki_rev_conflict", "wiki_edit", { uuid: c.uuid, rev: 1, body: "늦은 고침" });
+    assert.deepEqual([e.wiki.parts[0].rev, e.wiki.parts[0].body], [2, "앞선 고침"]);
+  } finally { h.stop(); }
+});
+
+test("M9 값이 수백 개인 축에서도 옆 칸이 빠지지 않는다. M11 약속 글은 아공간의 것이라고 알려 준다", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const space = (await w(a, "wiki_space", { ...SPACE, axes: [{ name: "v", values: Array.from({ length: 300 }, (_, i) => `v${i}`) }] })).uuid;
+    await w(a, "wiki_add", add(space, ["v250"], "가")); await w(a, "wiki_add", add(space, ["v251"], "나"));
+    const [i] = (await w(a, "wiki_explore", { uuid: space })).items;
+    const [n] = (await w(a, "wiki_explore", { uuid: i.uuid })).near;
+    assert.deepEqual([n.items.map((x: any) => x.label), n.empty.length, n.emptyMore], [["v251"], 5, 293]);
+    const hits = (await w(a, "wiki_search", { query: "약속" })).hits;
+    assert.equal(hits[0].in.space, true);
+  } finally { h.stop(); }
+});
+
+test("M10 글을 못 쓰면 새 축 이름도 남지 않는다", async () => {
+  const h = await filled();
+  try {
+    const store = (h.t.hub as any).wiki, real = store.createItem;
+    store.createItem = () => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); };
+    const r = await h.a.req("wiki_add", { ...add(h.space, ["소리", "버그"], "x"), newValues: [{ axis: "분야", name: "소리", note: "y" }] }) as any;
+    store.createItem = real;
+    assert.equal(r.ok, false);
+    assert.equal((await w(h.a, "wiki_explore", { uuid: h.space })).axes[0].values.length, 3);
+  } finally { h.stop(); }
 });

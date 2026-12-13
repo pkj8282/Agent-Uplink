@@ -1,11 +1,11 @@
 // Wiki 명령(v3.3). server.ts는 켜짐·로그인만 확인하고 여기로 넘긴다. 입력은 AI가 만든 값이라 전부 검사한다.
-import { WikiError, type Author, type NewAxis, type WikiStore } from "./store.js";
+import { WikiError, type Author, type NewAxis, type NewContent, type WikiStore } from "./store.js";
 import { fold, searchWiki } from "./search.js";
 import type { Where } from "./cube.js";
 import { MAX_STORED_TEXT_LENGTH, MAX_TEXT_LENGTH } from "../../shared/protocol.js";
 import {
   WIKI_ALSO_MAX, WIKI_LINKS_MAX, WIKI_NOTE_MAX, WIKI_PAGE, WIKI_PROMISE_CHARS, WIKI_READ_CHARS, WIKI_READ_IDS_MAX, WIKI_SUMMARY_MAX, WIKI_TITLE_MAX,
-  type WikiAxis, type WikiContent, type WikiContentInfo, type WikiCount, type WikiItem, type WikiLink, type WikiNear, type WikiNode, type WikiPart, type WikiPlace, type WikiReply, type WikiSpace, type WikiValue,
+  type WikiAxis, type WikiContent, type WikiContentInfo, type WikiCount, type WikiHome, type WikiItem, type WikiLink, type WikiNear, type WikiNode, type WikiPart, type WikiPlace, type WikiReply, type WikiSpace, type WikiValue,
 } from "../../shared/wiki.js";
 
 type Req = Record<string, unknown>;
@@ -22,8 +22,10 @@ export interface WikiOpsDeps {
 }
 
 const NEAR_MAX = 5;
-/** 이웃·빈 칸을 살펴볼 축 값의 최대 개수. */
-const NEAR_SCAN = 200;
+/** 이웃을 보여 주는 축의 최대 개수(이웃이 있는 축 먼저). */
+const NEAR_AXES = 30;
+/** 번호만 쓰던 축에 이름을 붙일 수 있는 가장 큰 번호. */
+const NUMBER_FILL = 1000;
 const KNOWN_MAX = 50;
 
 const isObj = (v: unknown): v is Req => !!v && typeof v === "object" && !Array.isArray(v);
@@ -40,16 +42,17 @@ const fits = (at: readonly number[], where: Where) => [...where].every(([a, v]) 
 const info = (c: WikiContent): WikiContentInfo => ({ uuid: c.uuid, rev: c.rev, title: c.title, confirmed: !!c.confirmed });
 
 export class WikiOps {
-  /** 세션 → 아공간 → 마지막으로 본 약속의 모양. */
-  private seen = new WeakMap<object, Map<string, string>>();
+  /** 세션 → 그 세션이 본문까지 본 약속 글(uuid:rev)과 축 모양. */
+  private seen = new WeakMap<object, Set<string>>();
 
   constructor(private readonly d: WikiOpsDeps) {}
 
   run(op: string, q: Req, who: WikiCaller): WikiReply {
+    this.d.store.sync(); // 사람이 폴더에서 고치거나 옮긴 것
     switch (op) {
       case "wiki_explore": return this.explore(q, who);
       case "wiki_search": return this.search(q);
-      case "wiki_read": return this.read(q);
+      case "wiki_read": return this.read(q, who);
       case "wiki_add": return this.add(q, who);
       case "wiki_edit": return this.edit(q, who);
       case "wiki_space": return this.space(q, who);
@@ -94,6 +97,9 @@ export class WikiOps {
       if (i >= 0) return i;
       if (/^\d{1,10}$/.test(want)) return this.value(axis, index, Number(want));
     } else if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v < 2 ** 31) {
+      // 값 이름이 숫자인 축(장·버전·연도)에서는 번호가 아니라 이름으로 본다
+      const i = axis.values.findIndex((x) => x.name !== undefined && key(x.name) === String(v));
+      if (i >= 0) return i;
       if (v < axis.values.length || !axis.values.some((x) => x.name !== undefined)) return v;
     }
     throw new WikiError("wiki_unknown_value", {
@@ -132,25 +138,30 @@ export class WikiOps {
   }
 
   // ───── 약속 ─────
-  private stamp(s: WikiSpace): string {
-    return s.contents.map((c) => `${c.uuid}:${c.rev}`).join();
+  private axesKey(s: WikiSpace): string {
+    return `${s.uuid}/${s.axes.length}`; // 축이 늘면 좌표의 뜻이 달라지므로 다시 보여 준다
   }
 
   private knows(s: WikiSpace, who: WikiCaller): boolean {
-    return this.seen.get(who.session)?.get(s.uuid) === this.stamp(s);
+    const seen = this.seen.get(who.session);
+    return !!seen?.has(this.axesKey(s)) && s.contents.every((c) => seen.has(`${c.uuid}:${c.rev}`));
   }
 
-  private saw(s: WikiSpace, who: WikiCaller): void {
-    let m = this.seen.get(who.session);
-    if (!m) {
-      m = new Map();
-      this.seen.set(who.session, m);
-    }
-    m.set(s.uuid, this.stamp(s));
+  private saw(who: WikiCaller, keys: string[]): void {
+    const seen = this.seen.get(who.session) ?? new Set<string>();
+    this.seen.set(who.session, seen);
+    for (const k of keys) seen.add(k);
   }
 
-  private promise(s: WikiSpace): WikiContentInfo[] {
+  private sawAll(s: WikiSpace, who: WikiCaller): void {
+    this.saw(who, [this.axesKey(s), ...s.contents.map((c) => `${c.uuid}:${c.rev}`)]);
+  }
+
+  /** 약속을 보여 준다. 길어서 제목만 준 글은 본 것으로 치지 않는다(wiki_read로 읽으면 된다). */
+  private promise(s: WikiSpace, who: WikiCaller): WikiContentInfo[] {
     const whole = s.contents.reduce((n, c) => n + c.body.length, 0) <= WIKI_PROMISE_CHARS;
+    if (whole) this.sawAll(s, who);
+    else this.saw(who, [this.axesKey(s)]);
     return s.contents.map((c) => ({ ...info(c), ...(whole ? { body: c.body } : {}) }));
   }
 
@@ -172,8 +183,8 @@ export class WikiOps {
     return n.kind === "space" ? n : this.spaceNode(this.d.store.spaceOf(n.uuid));
   }
 
-  private placeOf(n: WikiNode): { uuid: string; title: string; place: WikiPlace[] } {
-    return { uuid: n.uuid, title: n.title, place: n.kind === "item" ? this.place(this.home(n).axes, n.at) : [] };
+  private placeOf(n: WikiNode): WikiHome {
+    return { uuid: n.uuid, title: n.title, ...(n.kind === "item" ? { place: this.place(this.home(n).axes, n.at) } : { place: [], space: true as const }) };
   }
 
   private itemsIn(s: WikiSpace, where: Where): WikiItem[] {
@@ -222,7 +233,7 @@ export class WikiOps {
     return {
       type: "item", uuid: n.uuid, rev: n.rev, title: n.title, summary: n.summary, place: this.place(s.axes, n.at),
       space: { uuid: s.uuid, title: s.title }, contents: n.contents.map(info),
-      links: this.linksOf(s).filter((l) => sameCell(l.at, n.at)).slice(0, WIKI_LINKS_MAX).map((l) => this.link(s, l)), near: this.near(s, n),
+      links: this.linksOf(s).filter((l) => sameCell(l.at, n.at)).slice(0, WIKI_LINKS_MAX).map((l) => this.link(s, l)), ...this.near(s, n),
     };
   }
 
@@ -233,7 +244,7 @@ export class WikiOps {
     const links = this.linksOf(s).filter((l) => fits(l.at, where) && !fits(l.item.at, where));
     const base = {
       type: "space" as const, links: offset ? [] : links.slice(0, WIKI_LINKS_MAX).map((l) => this.link(s, l)), linksMore: Math.max(0, links.length - WIKI_LINKS_MAX), uuid: s.uuid, rev: s.rev, title: s.title, summary: s.summary, axes: [...s.axes], ...(s.view ? { view: [...s.view] } : {}),
-      promise: this.promise(s), problems: this.d.store.problems().length, offset,
+      promise: this.promise(s, who), problems: this.d.store.problems().length, offset,
     };
     if (q.group !== undefined) {
       if (!Array.isArray(q.group)) throw new WikiError("wiki_where_invalid");
@@ -249,7 +260,6 @@ export class WikiOps {
         g.links.add(l.content.uuid);
       }
       groups.sort((a, b) => { const i = a.at.findIndex((v, n) => v !== b.at[n]); return i < 0 ? 0 : a.at[i] - b.at[i]; });
-      this.saw(s, who);
       return {
         ...base, total: groups.length, items: [],
         groups: groups.slice(offset, offset + WIKI_PAGE).map((g) => {
@@ -262,7 +272,6 @@ export class WikiOps {
     const items = this.itemsIn(s, where);
     const here = new Map<string, Set<string>>();
     for (const l of this.linksOf(s)) { const k = trimCoord(l.at).join(); here.set(k, (here.get(k) ?? new Set()).add(l.content.uuid)); }
-    this.saw(s, who);
     return {
       ...base, total: items.length,
       items: items.slice(offset, offset + WIKI_PAGE).map((i) => {
@@ -272,26 +281,31 @@ export class WikiOps {
     };
   }
 
-  private near(s: WikiSpace, n: WikiItem): WikiNear[] {
-    // 이름 있는 축은 등록된 값 전부, 번호만 쓰는 축은 실제로 쓰인 값만 살펴본다
-    const used = s.axes.map((a) => (a.values.length ? null : new Set<number>()));
-    if (used.some(Boolean)) {
-      for (const i of this.d.store.items(s.uuid)) used.forEach((u, a) => { if (u && u.size < NEAR_SCAN) u.add(i.at[a] ?? 0); });
-    }
-    const values = s.axes.map((a, i) => {
-      const u = used[i];
-      return u ? [...u].sort((x, y) => x - y) : [...a.values.keys()].slice(0, NEAR_SCAN);
-    });
-    return this.d.store.cube(s.uuid).neighbors(n.at, values).map(({ axis, items, empty }) => {
-      const a = s.axes[axis];
+  /** 한 축만 다른 요소와 빈 값. 번호만 쓰는 축은 빈 값을 알 수 없으므로 있는 것만. */
+  private near(s: WikiSpace, n: WikiItem): { near: WikiNear[]; nearMore: number } {
+    const found = this.d.store.cube(s.uuid).neighbors(n.at);
+    const rows: WikiNear[] = [];
+    let nearMore = 0;
+    const axes = [...found.keys(), ...s.axes.keys()];
+    for (const axis of new Set(axes)) {
+      const a = s.axes[axis], items = found.get(axis) ?? [];
+      const used = new Set([n.at[axis] ?? 0, ...items.map((i) => i.at[axis] ?? 0)]);
+      const gaps = a.values.length - [...used].filter((v) => v < a.values.length).length;
+      if (!items.length && gaps <= 0) continue;
+      if (rows.length >= NEAR_AXES) {
+        nearMore++;
+        continue;
+      }
+      const empty: number[] = [];
+      for (let v = 0; v < a.values.length && empty.length < NEAR_MAX; v++) if (!used.has(v)) empty.push(v);
       const named = (value: number) => ({ value, ...(a.values[value]?.name !== undefined ? { label: a.values[value].name } : {}) });
-      const gaps = used[axis] ? [] : empty;
-      return {
+      rows.push({
         axis, ...(a.name !== undefined ? { name: a.name } : {}),
         items: items.slice(0, NEAR_MAX).map((i) => ({ uuid: i.uuid, title: i.title, ...named(i.at[axis] ?? 0) })), more: Math.max(0, items.length - NEAR_MAX),
-        empty: gaps.slice(0, NEAR_MAX).map(named), emptyMore: Math.max(0, gaps.length - NEAR_MAX),
-      };
-    });
+        empty: empty.map(named), emptyMore: Math.max(0, gaps - empty.length),
+      });
+    }
+    return { near: rows.sort((x, y) => x.axis - y.axis), nearMore };
   }
 
   private search(q: Req): WikiReply {
@@ -317,10 +331,19 @@ export class WikiOps {
     };
   }
 
-  private read(q: Req): WikiReply {
+  private part(node: WikiNode, c: WikiContent): WikiPart {
+    return {
+      uuid: c.uuid, rev: c.rev, title: c.title, body: c.body, byName: c.byName, at: c.at,
+      ...(c.confirmed ? { confirmed: { how: c.confirmed.how, byName: c.confirmed.byName, at: c.confirmed.at } } : {}), in: this.placeOf(node),
+      ...(c.also?.length && node.kind === "item" ? { also: c.also.map((at) => this.place(this.home(node).axes, at)) } : {}),
+    };
+  }
+
+  private read(q: Req, who: WikiCaller): WikiReply {
     const ids = q.ids;
     if (!Array.isArray(ids) || !ids.length || ids.length > WIKI_READ_IDS_MAX || !ids.every((x) => typeof x === "string")) throw new WikiError("wiki_ids_invalid", { max: WIKI_READ_IDS_MAX });
     const list: { node: WikiNode; content: WikiContent }[] = [], missing: string[] = [], had = new Set<string>();
+    const before = typeof q.before === "number" ? q.before : Infinity;
     for (const id of new Set(ids as string[])) {
       const one = this.d.store.content(id);
       const node = one?.node ?? this.d.store.node(id);
@@ -328,7 +351,8 @@ export class WikiOps {
         missing.push(shown(id));
         continue;
       }
-      const contents = one ? (q.history === true ? [...this.d.store.history(id), one.content] : [one.content]) : node.contents;
+      // 옛 글은 최근 것부터 — 되돌리려는 것은 대개 바로 앞의 글이다
+      const contents = !one ? node.contents : q.history === true ? [one.content, ...this.d.store.history(id).reverse()].filter((c) => c.rev < before) : [one.content];
       for (const content of contents) {
         const k = `${content.uuid}:${content.rev}`;
         if (had.has(k)) continue; // 요소와 그 안의 글을 같이 달라고 해도 한 번만
@@ -337,21 +361,19 @@ export class WikiOps {
       }
     }
     const parts: WikiPart[] = [], rest = new Set<string>();
-    let chars = 0;
+    let chars = 0, next: number | undefined;
     for (const { node, content: c } of list) {
       // 첫 글은 길어도 준다. 한 번 넘치면 뒤는 모두 나머지로(순서가 뒤섞이지 않게)
-      if (rest.size || (parts.length && chars + c.body.length > WIKI_READ_CHARS)) {
-        rest.add(c.uuid);
+      if (rest.size || next !== undefined || (parts.length && chars + c.body.length > WIKI_READ_CHARS)) {
+        if (q.history === true && ids.length === 1) next ??= c.rev + 1;
+        else rest.add(c.uuid);
         continue;
       }
       chars += c.body.length;
-      parts.push({
-        uuid: c.uuid, rev: c.rev, title: c.title, body: c.body, byName: c.byName, at: c.at,
-        ...(c.confirmed ? { confirmed: { how: c.confirmed.how, byName: c.confirmed.byName, at: c.confirmed.at } } : {}), in: this.placeOf(node),
-        ...(c.also?.length && node.kind === "item" ? { also: c.also.map((at) => this.place(this.home(node).axes, at)) } : {}),
-      });
+      parts.push(this.part(node, c));
+      if (node.kind === "space") this.saw(who, [`${c.uuid}:${c.rev}`]);
     }
-    return { type: "read", parts, missing, rest: [...rest] };
+    return { type: "read", parts, missing, rest: [...rest], ...(next !== undefined ? { before: next } : {}) };
   }
 
   // ───── 쓰기 ─────
@@ -369,41 +391,54 @@ export class WikiOps {
       const view = this.spaceView(s, {}, who); // 이 답으로 약속을 본 것이 된다
       throw Object.assign(new WikiError("wiki_promise_first", { title: s.title }), { wiki: { ...view, items: [], total: 0 } });
     }
-    const content = { title: this.line(q.title, "title", WIKI_TITLE_MAX, who), body: this.body(q.body, who) };
+    const content: NewContent = { title: this.line(q.title, "title", WIKI_TITLE_MAX, who), body: this.body(q.body, who) };
     const how = q.confirmed === undefined ? undefined : this.line(q.confirmed, "confirmed", WIKI_NOTE_MAX, who);
     if (q.at === undefined) {
       if (q.also !== undefined) throw new WikiError("wiki_edit_mismatch"); // 약속은 아공간 전체의 것이라 바로가기가 없다
       const c = store.addContent(s.uuid, content, who, how);
-      this.saw(this.spaceNode(s.uuid), who);
+      this.sawAll(this.spaceNode(s.uuid), who);
       return this.doneContent("content", c, s.uuid);
     }
-    const fresh = this.newValues(s, q.newValues, who);
-    const axes = s.axes.map((a, i) => ({ ...a, values: [...a.values, ...fresh.filter((f) => f.axis === i).map(({ name, note }): WikiValue => ({ name, note }))] }));
+    const values = this.newValues(s, q.newValues, who);
+    const axes = s.axes.map((a, i) => ({ ...a, values: values[i] ?? a.values }));
     const at = this.coord(axes, q.at);
-    const entry = { ...content, ...(q.also === undefined ? {} : { also: this.also(axes, at, q.also) }) };
+    if (q.also !== undefined) content.also = this.also(axes, at, q.also);
     const here = store.cube(s.uuid).get(at);
     const title = here ? "" : this.line(q.itemTitle, "itemTitle", WIKI_TITLE_MAX, who, false);
     const summary = here ? "" : this.line(q.itemSummary, "itemSummary", WIKI_SUMMARY_MAX, who, false);
     if (!here && !title) throw new WikiError("wiki_item_title_required");
-    if (fresh.length) store.addValues(s.uuid, fresh); // 나머지를 다 확인한 뒤에만
-    if (here) return this.doneContent("content", store.addContent(here.uuid, entry, who, how), here.uuid);
-    const made = store.createItem(s.uuid, at, { title, summary }, entry, who, how);
-    return this.doneContent("content", made.contents[0], made.uuid);
+    const added = values.some(Boolean);
+    if (added) store.setValues(s.uuid, values.map((v, i) => v ?? s.axes[i].values)); // 나머지를 다 확인한 뒤에만
+    try {
+      if (here) return this.doneContent("content", store.addContent(here.uuid, content, who, how), here.uuid);
+      const made = store.createItem(s.uuid, at, { title, summary }, content, who, how);
+      return this.doneContent("content", made.contents[0], made.uuid);
+    } catch (e) {
+      if (added) store.setValues(s.uuid, s.axes.map((a) => a.values)); // 글을 못 썼으면 새 이름도 되돌린다
+      throw e;
+    }
   }
 
-  /** 새 축 값: 뜻을 같이 적어야 한다. 이미 있는 이름이면 그것을 쓴다. */
-  private newValues(s: WikiSpace, v: unknown, who: Author): { axis: number; name: string; note: string }[] {
-    if (v === undefined) return [];
+  /** 새 축 값: 뜻을 같이 적어야 한다. 이미 있는 이름이면 그것을 쓴다. 결과[축] = 새 값까지 넣은 그 축의 값 전부. */
+  private newValues(s: WikiSpace, v: unknown, who: Author): (WikiValue[] | undefined)[] {
+    const out: (WikiValue[] | undefined)[] = s.axes.map(() => undefined);
+    if (v === undefined) return out;
     if (!Array.isArray(v) || v.length > 20 || !v.every(isObj)) throw new WikiError("wiki_note_required");
-    const out: { axis: number; name: string; note: string }[] = [];
     for (const x of v) {
       const axis = this.axis(s, x.axis);
       const name = this.line(x.name, "newValues.name", WIKI_TITLE_MAX, who);
-      const same = (n: string | undefined) => n !== undefined && key(n) === key(name);
-      if (s.axes[axis].values.some((y) => same(y.name)) || out.some((y) => y.axis === axis && same(y.name))) continue;
+      const list = out[axis] ?? [...s.axes[axis].values];
+      if (list.some((y) => y.name !== undefined && key(y.name) === key(name))) continue;
       const note = typeof x.note === "string" && x.note.trim() ? this.line(x.note, "newValues.note", WIKI_NOTE_MAX, who) : "";
       if (!note) throw new WikiError("wiki_note_required");
-      out.push({ axis, name, note });
+      // 번호만 쓰던 축: 이미 쓰인 번호 뒤에 붙인다(앞 번호에 이름이 붙어 있던 요소의 뜻이 바뀌지 않게)
+      const last = this.d.store.items(s.uuid).reduce((m, i) => Math.max(m, i.at[axis] ?? 0), -1);
+      if (last >= list.length) {
+        if (last > NUMBER_FILL) throw new WikiError("wiki_number_axis", { axis: s.axes[axis].name ?? String(axis) });
+        while (list.length <= last) list.push({});
+      }
+      list.push({ name, note });
+      out[axis] = list;
     }
     return out;
   }
@@ -418,13 +453,17 @@ export class WikiOps {
       if (!has("title", "body", "confirmed", "also")) throw new WikiError("wiki_nothing_to_edit");
       const home = this.home(found.node), homeAt = found.node.kind === "item" ? found.node.at : [];
       const knew = found.node.kind === "space" && this.knows(found.node, who);
+      if (rev !== found.content.rev) {
+        // 지금 글을 같이 돌려준다 — 번호만 알려 주면 읽지 않고 다시 덮기 쉽다
+        throw Object.assign(new WikiError("wiki_rev_conflict", { rev: found.content.rev }), { wiki: { type: "read", parts: [this.part(found.node, found.content)], missing: [], rest: [] } satisfies WikiReply });
+      }
       const c = store.editContent(found.content.uuid, rev, {
         ...(q.title !== undefined ? { title: this.line(q.title, "title", WIKI_TITLE_MAX, who) } : {}),
         ...(q.body !== undefined ? { body: this.body(q.body, who) } : {}),
         ...(q.confirmed !== undefined ? { confirmed: q.confirmed === null ? null : this.line(q.confirmed, "confirmed", WIKI_NOTE_MAX, who) } : {}),
         ...(q.also !== undefined ? { also: this.also(home.axes, homeAt, q.also) } : {}),
       }, who);
-      if (knew) this.saw(this.spaceNode(found.node.uuid), who); // 약속을 고친 쪽은 새 약속을 이미 안다
+      if (knew) this.sawAll(this.spaceNode(found.node.uuid), who); // 약속을 고친 쪽은 새 약속을 이미 안다
       return this.doneContent("edited", c, found.node.uuid);
     }
     const n = this.node(q.uuid);
@@ -481,7 +520,7 @@ export class WikiOps {
     const promise = { title: this.line(q.promiseTitle, "promiseTitle", WIKI_TITLE_MAX, who), body: this.body(q.promiseBody, who) };
     const view = q.view === undefined ? {} : { view: this.viewAxes({ axes: axes.map((a) => ({ ...a, id: "", values: a.values ?? [] })) }, q.view) };
     const s = store.createSpace({ title, summary, axes, promise, ...view }, who);
-    this.saw(s, who);
+    this.sawAll(s, who);
     return { type: "done", what: "space", uuid: s.uuid, rev: s.rev, title: s.title };
   }
 
