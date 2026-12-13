@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { writeFileAtomic } from "./fsutil.js";
+import { renameWithRetry, writeFileAtomic } from "./fsutil.js";
 import { TrashItemInfo } from "../shared/protocol.js";
 import { isSafeAccountId, isUuid } from "./ids.js";
 import { escapeControls } from "../shared/controlChars.js";
@@ -119,20 +119,6 @@ export function parseAccountRecord(raw: string | null): { uuid: string; name: st
     };
   } catch {
     return null;
-  }
-}
-
-/** 다른 프로그램(백신·백업 도구)이 잠시 잡고 있는 파일을 위해 짧게 재시도하는 rename. */
-function renameWithRetry(src: string, dest: string): void {
-  for (let i = 0; ; i++) {
-    try {
-      fs.renameSync(src, dest);
-      return;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (i >= 4 || (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES")) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
-    }
   }
 }
 

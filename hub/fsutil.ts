@@ -47,3 +47,17 @@ export function backupCorrupt(file: string, now: number = Date.now()): string | 
     return null;
   }
 }
+
+/** 다른 프로그램(백신·백업 도구)이 잠시 잡고 있는 파일을 위해 짧게 재시도하는 rename. */
+export function renameWithRetry(src: string, dest: string): void {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (i >= 4 || (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES")) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    }
+  }
+}

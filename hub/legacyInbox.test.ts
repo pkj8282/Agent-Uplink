@@ -108,16 +108,18 @@ test("migrate_skips_non_member: 참가 안 한 서버의 남은 사본은 나중
   }
 });
 
-test("migrate_twice_after_crash: 옮기다 꺼져 일부만 적혔어도 다시 시작하면 같은 결과", async () => {
+test("migrate_resumes_after_crash: 옮기다 꺼져 일부 계정만 끝났어도, 끝난 계정은 그대로 두고 나머지를 마저 옮긴다", async () => {
   const o = await oldData();
   writeOld(o.dir, "a", toOld(o.all), 6);
-  // a의 위치 파일만 엉뚱하게 적힌 채 꺼진 상태(옛 폴더 이름이 그대로면 처음부터 다시 한다)
+  writeOld(o.dir, "b", toOld(o.all.map((m) => ({ ...m, from: "x" }))), 7);
   fs.mkdirSync(path.join(o.dir, "readstate"), { recursive: true });
-  fs.writeFileSync(path.join(o.dir, "readstate", "a.json"), JSON.stringify({ v: 1, start: Date.now(), joined: {}, channels: { lobby: 4, [o.cb]: 4 } }));
+  fs.writeFileSync(path.join(o.dir, "readstate", "a.json"), JSON.stringify({ v: 1, channels: { lobby: 3, [o.cb]: 3 } }));
   const t = await startTestHub({ dataDir: o.dir });
   try {
     const a = await login(t.port, "a");
     assert.deepEqual(texts(await a.req("check")), ["s4", "l4"]);
+    assert.equal(fs.existsSync(path.join(o.dir, "readstate", "b.json")), true);
+    assert.equal(fs.existsSync(path.join(o.dir, LEGACY_DIR)), false);
     a.close();
   } finally { t.hub.stop(); }
 });
@@ -144,4 +146,62 @@ test("retire_twice: 보관 폴더가 이미 있으면 다른 이름으로(덮어
   retireLegacy(dir); // 없으면 아무 일도 안 함
   assert.deepEqual(fs.readdirSync(dir).sort(), [LEGACY_DONE_DIR, `${LEGACY_DONE_DIR}-2`, `${LEGACY_DONE_DIR}-3`]);
   assert.equal(fs.readFileSync(path.join(dir, `${LEGACY_DONE_DIR}-3`, "a.jsonl"), "utf8"), "3");
+});
+
+test("version_alternation: 3.2 → 3.1.2 → 3.2로 번갈아 켜도 안 읽은 글을 잃지 않는다(리뷰 C1)", async () => {
+  const dir = tempDir("uplink-old-");
+  const t1 = await startTestHub({ dataDir: dir });
+  const a1 = await login(t1.port, "a"), b1 = await login(t1.port, "b");
+  const dm = (await b1.req("open_dm", { peer: "a" })).channelId as string;
+  await b1.req("send", { channelId: dm, text: "3.2에서 온 글" });
+  a1.close(); b1.close(); t1.hub.stop();
+  fs.mkdirSync(path.join(dir, LEGACY_DIR)); // 3.1.2는 켜지기만 해도 이 폴더를 만든다
+  const t2 = await startTestHub({ dataDir: dir });
+  try {
+    const a = await login(t2.port, "a");
+    assert.deepEqual(texts(await a.req("check")), ["3.2에서 온 글"]);
+    assert.equal(fs.readdirSync(dir).some((f) => f.startsWith(LEGACY_DIR)), false, "빈 폴더는 보관하지 않고 없앤다");
+    a.close();
+  } finally { t2.hub.stop(); }
+});
+
+test("rename_blocked: 옛 폴더 이름을 못 바꿔도 다음 시작 때 새 글을 잃거나 옛 글을 또 주지 않는다(리뷰 C1)", async () => {
+  const o = await oldData();
+  writeOld(o.dir, "a", toOld(o.all), 6);
+  const legacy = path.join(o.dir, LEGACY_DIR);
+  const real = fs.renameSync;
+  fs.renameSync = ((s: fs.PathLike, d: fs.PathLike) => {
+    if (path.resolve(String(s)) === legacy) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    return real(s, d);
+  }) as typeof fs.renameSync;
+  try {
+    const t1 = await startTestHub({ dataDir: o.dir });
+    assert.ok(fs.existsSync(legacy));
+    const a = await login(t1.port, "a"), b = await login(t1.port, "b");
+    assert.deepEqual(texts(await a.req("check")), ["s4", "l4"]);
+    await b.req("send", { channelId: o.cb, text: "그 뒤의 새 글" });
+    a.close(); b.close(); t1.hub.stop();
+    const t2 = await startTestHub({ dataDir: o.dir });
+    const a2 = await login(t2.port, "a");
+    assert.deepEqual(texts(await a2.req("check")), ["그 뒤의 새 글"]);
+    a2.close(); t2.hub.stop();
+  } finally { fs.renameSync = real; }
+});
+
+test("unreadable_legacy_retries_next_start: 옛 파일 하나를 못 읽으면 그 계정은 다음 시작 때 다시 옮긴다", async () => {
+  const o = await oldData();
+  writeOld(o.dir, "a", toOld(o.all), 6);
+  const real = fs.readFileSync;
+  fs.readFileSync = ((f: any, ...r: any[]) => {
+    if (String(f).endsWith(path.join(LEGACY_DIR, "a.jsonl"))) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    return (real as any)(f, ...r);
+  }) as typeof fs.readFileSync;
+  try { (await startTestHub({ dataDir: o.dir })).hub.stop(); } finally { fs.readFileSync = real; }
+  assert.ok(fs.existsSync(path.join(o.dir, LEGACY_DIR)));
+  const t = await startTestHub({ dataDir: o.dir });
+  try {
+    const a = await login(t.port, "a");
+    assert.deepEqual(texts(await a.req("check")), ["s4", "l4"]);
+    a.close();
+  } finally { t.hub.stop(); }
 });

@@ -30,8 +30,6 @@ export interface TrashDeps {
   accounts: AccountStore;
   channels: ChannelStore;
   readState: ReadState;
-  /** 위치 기록이 없는 계정을 지금부터로 시작한다(Hub). */
-  startReading: (uuid: string) => void;
   trash: TrashStore;
   maxChannelsPerServer: () => number;
   /** 콘솔 안내 언어. */
@@ -369,7 +367,7 @@ export class TrashOps {
 
   /** 복원 실행(멱등 — 시작 복구가 restoring 항목에 다시 호출한다). */
   private finishRestore(meta: TrashMeta): RestoreReport {
-    const { trash, channels, dm, accounts } = this.d;
+    const { trash, channels, dm, accounts, readState } = this.d;
     const report: RestoreReport = { renamed: [], dmsRestored: 0, dmsLeft: 0, itemRemoved: false };
     if (meta.kind === "channel" || meta.kind === "server") {
       const servers = this.storeOf(meta);
@@ -436,8 +434,18 @@ export class TrashOps {
       if (!accounts.get(uuid)) {
         const rec = parseAccountRecord(trash.readFile(meta.id, "account.json"));
         const ok = rec && rec.uuid === uuid ? rec : null;
+        // 안 읽은 곳부터 이어서(v3.2). 계정보다 먼저 적는다 — 사이에 꺼지면 계정이 없는 쪽으로 남아 다시 한다.
+        if (ok?.read) readState.set(uuid, Object.entries(ok.read.channels));
         accounts.restore(ok ?? { uuid, name: meta.name, createdAt: meta.deletedAt });
-        if (ok?.read) this.d.readState.put(uuid, ok.read); // 안 읽은 곳부터 이어서(v3.2)
+      } else if (!meta.accountRestored) {
+        // 지워진 사이 그 세션이 다시 들어와 새 계정이 된 경우: 더 앞선(덜 읽은) 위치로 되돌린다 — 겹쳐 받는 것은 괜찮고 잃는 것은 안 된다.
+        const rec = parseAccountRecord(trash.readFile(meta.id, "account.json"));
+        if (rec?.read && rec.uuid === uuid) {
+          readState.set(uuid, Object.entries(rec.read.channels).filter(([c, m]) => {
+            const cur = readState.mark(uuid, c);
+            return cur === undefined || (typeof cur === "number" && typeof m === "number" && m < cur);
+          }));
+        }
       }
       // 계정을 되살리면 지울 때 빠진 서버에 다시 넣는다 — 그 사이 지워진 서버(리스트에 줄이 없음)는 빼고
       if (meta.memberships && this.d.memberships) {
@@ -461,7 +469,6 @@ export class TrashOps {
         report.dmsRestored++;
       }
       report.dmsLeft = left.length;
-      if (!this.d.readState.has(uuid)) this.d.startReading(uuid); // 참가·DM을 되돌린 뒤라 그 채널들도 지금 끝부터
       if (left.length === 0) {
         trash.remove(meta.id);
         report.itemRemoved = true;

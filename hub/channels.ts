@@ -54,7 +54,12 @@ export class ChannelStore {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const entry: Entry = { channel: ch, ring: [], older: false, seq: 0, file };
     if (fs.existsSync(file)) {
-      const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+      const raw = fs.readFileSync(file, "utf8");
+      // 쓰다 꺼져 끝이 잘린 줄이면 줄을 바꿔 둔다 — 다음 글이 그 줄에 붙어 같이 깨지지 않게(글은 여기에만 있다)
+      if (raw && !raw.endsWith("\n")) {
+        try { fs.appendFileSync(file, "\n"); } catch { /* 쓰기 실패는 append와 같은 관례 */ }
+      }
+      const lines = raw.split("\n").filter(Boolean);
       entry.older = lines.length > this.ringSize;
       for (const line of lines.slice(-this.ringSize)) {
         const m = this.parseLine(line);
@@ -72,7 +77,7 @@ export class ChannelStore {
   private parseLine(line: string): Message | null {
     try {
       const m = JSON.parse(line) as Message;
-      if (!Number.isSafeInteger(m.seq)) return null;
+      if (!Number.isSafeInteger(m.seq) || typeof m.from !== "string" || typeof m.text !== "string") return null;
       // 디스크 입구(v2.1.2): 보낸 이름과 본문(줄바꿈·탭은 유지)
       const at = { source: "disk" as const, where: "log", account: String(m.from) };
       if (typeof m.fromName === "string") m.fromName = this.guard(m.fromName, { ...at, field: "fromName" });

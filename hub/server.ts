@@ -11,7 +11,7 @@ import { secureDataDir, SecureDeps } from "./secure.js";
 import { newNonce, isNonce, clientProof, hubProof, proofEquals } from "../shared/auth.js";
 import { ChannelStore } from "./channels.js";
 import { AccountStore } from "./accounts.js";
-import { ReadState, type Mark } from "./readState.js";
+import { ReadState } from "./readState.js";
 import { LEGACY_DIR, legacyUnread, retireLegacy } from "./legacyInbox.js";
 import { DmStore } from "./dm.js";
 import { ServerStore } from "./servers.js";
@@ -229,7 +229,7 @@ export class Hub {
     this.trash = new TrashStore({ dir: this.opts.dataDir });
     this.trashOps = new TrashOps({
       dataDir: this.opts.dataDir, servers: this.servers, dm: this.dm, accounts: this.accounts,
-      channels: this.channels, readState: this.readState, startReading: (uuid) => this.startReading(uuid), trash: this.trash,
+      channels: this.channels, readState: this.readState, trash: this.trash,
       maxChannelsPerServer: () => this.config.maxChannelsPerServer,
       lang: () => this.lang(),
       comms: () => this.conn.trashDeps(),
@@ -256,10 +256,8 @@ export class Hub {
     if (this.memberships.fresh) this.seedMemberships();
     // 이전 버전 삭제·크래시로 남은 로그를 휴지통으로(손상된 서버 인덱스면 서버 쪽은 건너뜀 — 손으로 되살릴 여지)
     this.trashOps.sweepOrphans({ servers: !this.servers.sweepBlocked, dm: true });
-    // 정리로 비워진 채널 기록의 번호가 이미 읽은 위치 밑으로 돌아가지 않게
-    for (const ch of this.channels.all()) this.raiseSeqFloor(ch);
     this.migrateLegacyInbox();
-    for (const uuid of this.accounts.allUuids()) if (!this.readState.has(uuid)) this.startReading(uuid);
+    this.settlePositions();
     this.channels.onRegister = (ch) => this.channelAppeared(ch);
     this.security.finishStartupScan();
     this.setConnStatusSource(this.conn);
@@ -780,7 +778,7 @@ export class Hub {
           }
         }
         const acc = this.accounts.getOrCreate(req.uuid, loginName, area);
-        if (!this.readState.has(acc.uuid)) this.startReading(acc.uuid);
+        if (!this.readState.has(acc.uuid)) this.fillPositions(acc.uuid); // 새 계정은 지금부터
         if (!existingAcc && area === "connection") this.conn.accountsChanged();
         // 다른 계정으로 전환: 이전 계정으로 걸어 둔 wait를 빈 결과로 끝낸다.
         // (남겨 두면 이전 계정 앞 메시지가 이 연결로 새거나, 새 주인이 받지 못하고 유실된다.)
@@ -910,8 +908,8 @@ export class Hub {
         }
         // changed: 새로 참가했거나(join) 빠졌으면(leave) true — 이미 그 상태면 false(오류 아님)
         const changed = req.op === "join_server" ? this.memberships.join(id, uuid) : this.memberships.leave(id, uuid);
-        if (changed && req.op === "join_server") this.startServer(id, uuid);
-        else if (changed) this.readState.leave(uuid, id, [...this.serverEnds(id).map(([c]) => c), ...this.trashChannelIds(id)]);
+        if (changed && req.op === "join_server") this.readState.set(uuid, this.serverEnds(id)); // 참가한 뒤의 글부터
+        else if (changed) this.readState.drop(uuid, [...this.serverEnds(id).map(([c]) => c), ...this.trashChannelIds(id)]);
         reply({ ok: true, changed });
         return;
       }
@@ -1180,10 +1178,8 @@ export class Hub {
         const spaceIds = new Set(this.conn.space1Status().filter((sp) => sp.role === "member").map((sp) => sp.spaceId));
         try { for (const d of fs.readdirSync(path.join(this.opts.dataDir, "connection", "spaces1"))) spaceIds.add(d); } catch { /* 없음 */ }
         const real = [...this.servers.listServers().map((s) => s.id), ...[...spaceIds].map((id) => `s1:${id}`)];
-        const before = this.memberships.all();
         const report = this.memberships.sync({ servers: real, accounts: this.accounts.allUuids() });
-        // 새로 참가 처리된 계정은 지금부터(옛 글이 쏟아지지 않게)
-        for (const [s, l] of Object.entries(this.memberships.all())) for (const u of l) if (!before[s]?.includes(u)) this.startServer(s, u);
+        this.settlePositions(); // 새로 참가 처리됐고 위치가 없으면 지금부터
         reply({ ok: true, ...report });
         return;
       }
@@ -1262,6 +1258,7 @@ export class Hub {
         if (!adminAuth()) return;
         const q = req as { trashId?: unknown; confirmRename?: unknown };
         const r = this.trashOps.restore(q.trashId, q.confirmRename === true);
+        this.settlePositions(); // 되살리며 참가자가 늘었거나 계정이 돌아왔으면
         if (r.ok) reply({ ok: true, restored: r.report });
         else reply({ ...this.err(r.code, r.key, r.params), ...(r.conflicts ? { conflicts: r.conflicts } : {}) });
         return;
@@ -1367,7 +1364,8 @@ export class Hub {
     const settle = (h: (typeof heads)[number]): boolean => {
       for (;;) {
         if (h.i >= h.buf.length) {
-          h.buf = this.channels.since(h.ch.id, h.last, max);
+          // 내 글만 길게 이어지면 여러 번 읽게 되므로 한 번에 다 가져온다
+          h.buf = this.channels.since(h.ch.id, h.last, Number.MAX_SAFE_INTEGER);
           h.i = 0;
           if (!h.buf.length) return false;
         }
@@ -1380,9 +1378,9 @@ export class Hub {
     };
     for (const ch of this.channels.all()) {
       if (!this.canSee(ch, uuid)) continue;
-      const mark = this.readState.mark(uuid, ch.id);
-      const last = typeof mark === "number" ? mark : this.channels.seqBefore(ch.id, mark?.fromTs ?? this.readState.since(uuid, ch.serverId));
-      if (typeof mark !== "number") moved.set(ch.id, last); // 시각을 번호로 굳힌다
+      const mark = this.readState.mark(uuid, ch.id) ?? this.channels.lastSeq(ch.id); // 규칙상 늘 있다 — 없으면 지금부터
+      const last = typeof mark === "number" ? mark : this.channels.seqBefore(ch.id, mark.fromTs);
+      if (typeof mark !== "number") moved.set(ch.id, last); // 옮겨 온 시각을 번호로 굳힌다
       const h = { ch, buf: [] as Message[], i: 0, last };
       if (this.channels.lastSeq(ch.id) > last && settle(h)) heads.push(h);
     }
@@ -1400,33 +1398,31 @@ export class Hub {
       });
       if (!settle(h)) heads.splice(k, 1);
     }
-    this.readState.advance(uuid, moved);
+    this.readState.set(uuid, moved);
     return out;
   }
 
-  /** 볼 수 있는 채널들의 지금 끝. */
-  private visibleEnds(uuid: string): [string, number][] {
-    return this.channels.all().filter((ch) => this.canSee(ch, uuid)).map((ch) => [ch.id, this.channels.lastSeq(ch.id)]);
+  /** 볼 수 있는데 위치가 없는 채널은 지금 끝으로 적는다(시각으로 짐작하지 않는다). */
+  private fillPositions(uuid: string, channels: Channel[] = this.channels.all()): void {
+    this.readState.set(uuid, channels
+      .filter((ch) => this.readState.mark(uuid, ch.id) === undefined && this.canSee(ch, uuid))
+      .map((ch) => [ch.id, this.channels.lastSeq(ch.id)] as const));
+  }
+
+  /** 계정·참가자·채널이 한꺼번에 바뀐 뒤(시작·복원·동기화): 번호 바닥을 맞추고 빠진 위치를 채운다. */
+  private settlePositions(): void {
+    for (const ch of this.channels.all()) this.raiseSeqFloor(ch);
+    for (const uuid of this.accounts.allUuids()) this.fillPositions(uuid);
   }
 
   private serverEnds(serverId: string): [string, number][] {
     return this.channels.all().filter((ch) => ch.serverId === serverId).map((ch) => [ch.id, this.channels.lastSeq(ch.id)]);
   }
 
-  /** 새 계정(또는 위치 기록을 잃은 계정): 지금부터. */
-  private startReading(uuid: string): void {
-    this.readState.init(uuid, Date.now(), this.visibleEnds(uuid));
-  }
-
-  /** 서버에 새로 참가: 그 서버는 지금부터. */
-  private startServer(serverId: string, uuid: string): void {
-    this.readState.join(uuid, serverId, Date.now(), this.serverEnds(serverId));
-  }
-
   private markAllRead(channelId: string): void {
     const ch = this.channels.getChannel(channelId);
     if (!ch) return;
-    for (const uuid of this.accounts.allUuids()) if (this.canSee(ch, uuid)) this.readState.advance(uuid, new Map([[ch.id, this.channels.lastSeq(ch.id)]]));
+    for (const uuid of this.accounts.allUuids()) if (this.canSee(ch, uuid)) this.readState.set(uuid, [[ch.id, this.channels.lastSeq(ch.id)]]);
   }
 
   /** 거울(r:·m.)의 번호는 상대가 정하므로 건드리지 않는다. */
@@ -1437,13 +1433,9 @@ export class Hub {
   /** 채널이 목록에 들어옴(새로 만듦·복원·연결 복구). */
   private channelAppeared(ch: Channel): void {
     this.raiseSeqFloor(ch);
-    if (this.channels.lastSeq(ch.id) === 0) {
-      // 빈 채널은 첫 글부터 — 시각이 아니라 번호로 적어 둬야 그 사이 시계가 뒤로 가도 놓치지 않는다
-      for (const uuid of this.accounts.allUuids()) {
-        if (this.canSee(ch, uuid) && this.readState.mark(uuid, ch.id) === undefined) this.readState.advance(uuid, new Map([[ch.id, 0]]));
-      }
-      return;
-    }
+    // 다른 PC의 채널이면 이 뒤에 동기화가 밀린 글을 넣는다 — 그 전에 적어야 그 글들이 안 읽은 글이 된다
+    for (const uuid of this.accounts.allUuids()) this.fillPositions(uuid, [ch]);
+    if (this.channels.lastSeq(ch.id) === 0) return;
     // 안 읽은 글이 있을 수 있으니 깨운다 — 지금 진행 중인 일(서버 복원은 채널을 올린 다음 참가자 명단을 되돌림)이 끝난 뒤에.
     setImmediate(() => { if (!this.stopped) for (const uuid of [...this.waiters.keys()]) this.wake(uuid); });
   }
@@ -1461,7 +1453,10 @@ export class Hub {
     return ids;
   }
 
-  /** 3.1.2 이하의 받은편지함 사본을 읽은 위치로 한 번 바꾼다. 폴더 이름을 바꿔야 끝난 것 — 중간에 꺼지면 다음 시작 때 처음부터 다시. */
+  /**
+   * 3.1.2 이하의 받은편지함 사본을 읽은 위치로 바꾼다. 이미 위치 파일이 있는 계정은 건드리지 않고 없는 칸만 채운다 —
+   * 중간에 꺼졌거나, 폴더 이름을 못 바꿨거나, 옛 버전과 번갈아 켜도 그 사이의 새 글을 읽은 것으로 만들지 않게.
+   */
   private migrateLegacyInbox(): void {
     if (!fs.existsSync(path.join(this.opts.dataDir, LEGACY_DIR))) return;
     // 휴지통에 든 채널이 어느 서버 것이고 그때 누가 참가자였는지 — 참가 안 한 서버의 남은 사본은 옮기지 않는다
@@ -1480,15 +1475,14 @@ export class Hub {
       return trashed.get(id)?.(uuid) ?? true;
     };
     let failed: unknown = null;
-    const now = Date.now();
     for (const uuid of this.accounts.allUuids()) {
-      const channels = new Map<string, Mark>(this.visibleEnds(uuid));
       try {
-        for (const [id, ts] of legacyUnread(this.opts.dataDir, uuid, this.accounts.get(uuid)?.inboxCursor ?? 0)) if (allowed(id, uuid)) channels.set(id, { fromTs: ts });
+        const unread = legacyUnread(this.opts.dataDir, uuid, this.accounts.get(uuid)?.inboxCursor ?? 0);
+        this.readState.set(uuid, [...unread].filter(([id]) => this.readState.mark(uuid, id) === undefined && allowed(id, uuid)).map(([id, ts]) => [id, { fromTs: ts }] as const));
       } catch (e) {
         failed = e;
+        if (!this.readState.has(uuid)) this.readState.block(uuid); // 다음 시작 때 이 계정을 다시 옮긴다
       }
-      if (!this.readState.put(uuid, { v: 1, start: now, joined: {}, channels: Object.fromEntries(channels) })) failed ??= new Error("write failed");
     }
     try {
       if (failed) throw failed;

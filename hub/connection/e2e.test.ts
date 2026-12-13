@@ -124,6 +124,28 @@ test("RT-C13_member_cannot_send_to_unshared_channel: 구성원은 공유 안 된
   } finally { p.A.hub.stop(); p.B.hub.stop(); }
 });
 
+test("upgrade_keeps_messages_sent_while_off: 올린 뒤 처음 켤 때(위치 기록 없음) 꺼져 있던 동안 다른 PC가 쓴 글이 나온다(리뷰 I1)", async () => {
+  const p = await startHubPair();
+  let B2: Awaited<ReturnType<typeof startTestHub>> | null = null;
+  try {
+    const a = await login(p.A.port, "a-conn", "connection"), b = await login(p.B.port, "b-conn", "connection");
+    await a.req("send", { channelId: p.channelId, text: "읽은 글" });
+    const got: string[] = [];
+    await p.until(() => { void b.req("check").then((r) => got.push(...(r.items ?? []).map((i) => i.text))); return got.length > 0; });
+    b.close(); p.B.hub.stop();
+    for (const t of ["꺼진 동안 1", "꺼진 동안 2"]) await a.req("send", { channelId: p.channelId, text: t });
+    fs.rmSync(path.join(p.B.dataDir, "readstate"), { recursive: true });
+    fs.mkdirSync(path.join(p.B.dataDir, "notifications"));
+    B2 = await startTestHub({ dataDir: p.B.dataDir, connBackoffMs: [50, 100] });
+    await p.until(() => B2!.hub.conn.hasLiveConnection(), 10_000);
+    const b2 = await login(B2.port, "b-conn", "connection");
+    const all: string[] = [];
+    for (let i = 0; i < 100 && all.length < 2; i++) { all.push(...((await b2.req("check")).items ?? []).map((x) => x.text)); await new Promise((r) => setTimeout(r, 20)); }
+    assert.deepEqual(all, ["꺼진 동안 1", "꺼진 동안 2"]);
+    a.close(); b2.close();
+  } finally { p.A.hub.stop(); p.B.hub.stop(); B2?.hub.stop(); }
+});
+
 test("restart_reconnects_without_dup: A Hub 재시작 뒤 B가 다시 붙고 메시지는 한 번씩만", async () => {
   const p = await startHubPair();
   let A2: Awaited<ReturnType<typeof startTestHub>> | null = null;

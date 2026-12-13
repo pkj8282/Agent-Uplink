@@ -347,7 +347,7 @@ test("account_restore_keeps_unread: 지운 계정을 되살리면 안 읽은 글
 });
 
 test("old_trash_account_no_flood: 위치가 없거나 이상한 옛 휴지통 계정을 되살리면 지금부터", async () => {
-  for (const read of [undefined, "x", { v: 1, start: "0" }]) {
+  for (const read of [undefined, "x", { v: 1, channels: 5 }]) {
     const s = await setup();
     try {
       await s.b.req("send", { channelId: s.cb, text: "옛 글" });
@@ -405,4 +405,133 @@ test("corrupt_readstate_restarts_now: 위치 파일이 손상되면 옆에 남�
     assert.ok(fs.readdirSync(path.join(dir, "readstate")).some((f) => f.startsWith("a.json.corrupt-")));
     a.close(); b.close();
   } finally { t2.hub.stop(); }
+});
+
+// ───── 독립 리뷰에서 나온 경우(2026-12-13) ─────
+test("reseeded_membership_starts_now: 나간 계정이 참가자 리스트 다시 채우기로 돌아와도 옛 글이 쏟아지지 않는다(I3)", async () => {
+  const dir = tempDir("uplink-rp-");
+  const s = await setup(dir);
+  await s.a.req("send", { channelId: s.cb, text: "a도 글을 썼다" });
+  for (let i = 0; i < 3; i++) await s.b.req("send", { channelId: s.cb, text: `옛${i}` });
+  await s.a.req("check");
+  await s.a.req("leave_server", { serverId: s.sb });
+  await s.b.req("send", { channelId: s.cb, text: "나간 뒤" });
+  close(s); s.t.hub.stop();
+  fs.rmSync(path.join(dir, "memberships.json")); // 다음 시작 때 글쓴이로 다시 채운다
+  const t2 = await startTestHub({ dataDir: dir });
+  try {
+    const a = await login(t2.port, "a"), b = await login(t2.port, "b");
+    assert.deepEqual(texts(await a.req("check")), []);
+    await b.req("send", { channelId: s.cb, text: "새 글" });
+    assert.deepEqual(texts(await a.req("check")), ["새 글"]);
+    a.close(); b.close();
+  } finally { t2.hub.stop(); }
+});
+
+test("sync_keeps_existing_position: 동기화로 되돌아온 참가자의 위치가 있으면 안 읽은 글을 건너뛰지 않는다(M3)", async () => {
+  const dir = tempDir("uplink-rp-");
+  const s = await setup(dir);
+  await s.b.req("send", { channelId: s.cb, text: "안 읽음" });
+  close(s); s.t.hub.stop();
+  const f = path.join(dir, "memberships.json");
+  const m = JSON.parse(fs.readFileSync(f, "utf8"));
+  m.servers[s.sb].members = ["b"]; // 서버 관점에서만 빠진 상태
+  fs.writeFileSync(f, JSON.stringify(m));
+  const t2 = await startTestHub({ dataDir: dir });
+  try {
+    const adm = await admin(t2), a = await login(t2.port, "a");
+    assert.equal((await adm.req("admin_sync_memberships")).repaired, 1);
+    assert.deepEqual(texts(await a.req("check")), ["안 읽음"]);
+    a.close(); adm.c.close();
+  } finally { t2.hub.stop(); }
+});
+
+test("huge_position_ignored: 한 계정 파일의 말도 안 되게 큰 번호가 채널을 망가뜨리지 않는다(M1)", async () => {
+  const dir = tempDir("uplink-rp-");
+  const s = await setup(dir);
+  close(s); s.t.hub.stop();
+  const f = path.join(dir, "readstate", "a.json");
+  const j = JSON.parse(fs.readFileSync(f, "utf8"));
+  j.channels.lobby = Number.MAX_SAFE_INTEGER;
+  fs.writeFileSync(f, JSON.stringify(j));
+  const t2 = await startTestHub({ dataDir: dir });
+  try {
+    const a = await login(t2.port, "a"), b = await login(t2.port, "b");
+    for (const x of ["h1", "h2"]) assert.ok((await b.req("send", { channelId: "lobby", text: x })).seq! < 10);
+    assert.deepEqual(texts(await a.req("check")), ["h1", "h2"]);
+    a.close(); b.close();
+  } finally { t2.hub.stop(); }
+});
+
+test("account_restore_after_relogin: 지운 계정의 세션이 먼저 다시 들어와 있어도, 복원하면 안 읽은 글이 돌아온다(M2)", async () => {
+  const s = await setup();
+  try {
+    await s.b.req("send", { channelId: "lobby", text: "삭제 전 안 읽음" });
+    await s.adm.req("admin_delete_account", { uuid: "a" });
+    const a = await login(s.t.port, "a");
+    assert.deepEqual(texts(await a.req("check")), []);
+    await restore(s.adm, "account");
+    assert.deepEqual(texts(await a.req("check")), ["삭제 전 안 읽음"]);
+    a.close(); close(s);
+  } finally { s.t.hub.stop(); }
+});
+
+test("account_restore_raises_seq_floor: 계정이 휴지통에 있는 동안 기록이 비고 다시 켜져도, 되살린 계정이 새 글을 놓치지 않는다(M4)", async () => {
+  const dir = tempDir("uplink-rp-");
+  const s = await setup(dir);
+  for (let i = 0; i < 5; i++) await s.b.req("send", { channelId: "lobby", text: `p${i}` });
+  await s.a.req("check");
+  await s.adm.req("admin_delete_account", { uuid: "a" });
+  (s.t.hub as any).channels.prune("lobby", () => false);
+  close(s); s.t.hub.stop();
+  const rs = path.join(dir, "readstate", "b.json");
+  const j = JSON.parse(fs.readFileSync(rs, "utf8")); j.channels.lobby = 0; fs.writeFileSync(rs, JSON.stringify(j));
+  const t2 = await startTestHub({ dataDir: dir });
+  try {
+    const adm = await admin(t2), b = await login(t2.port, "b");
+    await restore(adm, "account");
+    for (const x of ["n1", "n2"]) await b.req("send", { channelId: "lobby", text: x });
+    const a = await login(t2.port, "a");
+    assert.deepEqual(texts(await a.req("check")), ["n1", "n2"]);
+    a.close(); b.close(); adm.c.close();
+  } finally { t2.hub.stop(); }
+});
+
+test("own_backlog_is_linear: 내 글만 많이 쌓여도 check가 기록 파일을 되풀이해 읽지 않는다(M5)", async () => {
+  const dir = tempDir("uplink-rp-");
+  const s = await setup(dir);
+  close(s); s.t.hub.stop();
+  fs.writeFileSync(path.join(dir, "servers", "lobby.jsonl"), Array.from({ length: 5000 }, (_, i) => JSON.stringify({ seq: i + 1, ts: i, channelId: "lobby", from: "a", fromName: "a", text: "내 글" })).join("\n") + "\n");
+  const t2 = await startTestHub({ dataDir: dir });
+  const real = fs.readFileSync;
+  let reads = 0;
+  try {
+    const a = await login(t2.port, "a");
+    fs.readFileSync = ((f: any, ...r: any[]) => { if (String(f).endsWith("lobby.jsonl")) reads++; return (real as any)(f, ...r); }) as typeof fs.readFileSync;
+    assert.deepEqual(texts(await a.req("check")), []);
+    assert.ok(reads <= 1, `기록 파일을 ${reads}번 읽음`);
+    a.close();
+  } finally { fs.readFileSync = real; t2.hub.stop(); }
+});
+
+test("second_partial_restore_keeps_progress: 남은 DM을 마저 복원해도, 그 사이 읽은 글이 다시 나오지 않는다", async () => {
+  const s = await setup();
+  try {
+    const c = await login(s.t.port, "c");
+    const dm = (await s.b.req("open_dm", { peer: "a" }) as any).channelId;
+    await s.b.req("send", { channelId: dm, text: "DM 안 읽음" });
+    await s.adm.req("admin_delete_account", { uuid: "a" });
+    await s.adm.req("admin_delete_account", { uuid: "b" });
+    const items = (await s.adm.req("admin_snapshot")).trash.filter((x: any) => x.kind === "account");
+    const idOf = (name: string) => items.find((x: any) => x.name === name).id;
+    const r1 = await s.adm.req("admin_restore_trash", { trashId: idOf("a") });
+    assert.equal(r1.restored.dmsLeft, 1, "상대 계정이 없어 DM은 남는다");
+    await c.req("send", { channelId: "lobby", text: "그 사이 글" });
+    const a = await login(s.t.port, "a");
+    assert.deepEqual(texts(await a.req("check")), ["그 사이 글"]);
+    assert.equal((await s.adm.req("admin_restore_trash", { trashId: idOf("b") })).ok, true);
+    assert.equal((await s.adm.req("admin_restore_trash", { trashId: idOf("a") })).restored.dmsRestored, 1);
+    assert.deepEqual(texts(await a.req("check")), ["DM 안 읽음"]);
+    a.close(); c.close(); close(s);
+  } finally { s.t.hub.stop(); }
 });

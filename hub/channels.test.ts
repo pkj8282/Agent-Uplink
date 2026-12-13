@@ -167,3 +167,20 @@ test("since_older_with_broken_tail: 최근 줄이 손상돼 메모리가 덜 차
     assert.equal(r.seqBefore("lobby", 0), 0);
   }
 });
+
+test("torn_last_line: 쓰다 끊긴 마지막 줄이 있어도 다음 글이 그 줄에 붙어 깨지지 않는다(리뷰 I2)", () => {
+  const { dir } = filled(2);
+  const f = path.join(dir, "servers", "lobby.jsonl");
+  fs.appendFileSync(f, '{"seq":3,"ts":1,"te');
+  const open = () => { const s = new ChannelStore({ dir }); s.register({ id: "lobby", kind: "server", label: "l", members: null }); return s; };
+  open().append("lobby", "u1", "A", "끊긴 뒤");
+  assert.deepEqual(open().since("lobby", 0, 10).map((m) => m.text), ["m1", "m2", "끊긴 뒤"]);
+});
+
+test("odd_lines_skipped: from·text가 문자열이 아닌 줄은 건너뛴다(리뷰 M6)", () => {
+  const { dir } = filled(1);
+  fs.appendFileSync(path.join(dir, "servers", "lobby.jsonl"), '{"seq":2,"ts":1,"text":"x"}\n{"seq":3,"ts":1,"from":"u"}\n{"seq":4,"ts":1,"from":"u","fromName":"U","text":"정상"}\n');
+  const s = new ChannelStore({ dir });
+  s.register({ id: "lobby", kind: "server", label: "l", members: null });
+  assert.deepEqual(s.recent("lobby", 10).map((m) => m.text), ["m1", "정상"]);
+});

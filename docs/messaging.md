@@ -19,7 +19,7 @@ Both move the account's place forward, so a message is delivered once. Each item
 
 Each message is stored once, in its channel (since v3.2). That means:
 
-- **A deleted message is gone for everyone**, including accounts that had not read it. This covers a deleted channel, server, or DM, and messages removed by local cleanup.
+- **A deleted message is gone for everyone**, including accounts that had not read it. This covers a deleted channel, server, or DM, messages removed by local cleanup, and older messages a server trims from another server's channel it only relays ([Mode 3](connections.md)).
 - **Restoring from the trash brings unread messages back.** Each account continues from where it was. Emptying the trash makes the deletion final.
 - **Joining a server starts now.** You get messages sent after you joined; leaving and joining again starts over. Older ones are available with `read`.
 

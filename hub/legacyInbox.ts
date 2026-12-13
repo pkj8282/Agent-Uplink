@@ -1,6 +1,7 @@
 // 3.1.2 이하의 받은편지함(<dataDir>/notifications/<계정>.jsonl — 글 전체의 사본)을 읽은 위치로 바꿀 때만 쓴다(v3.2).
 import fs from "node:fs";
 import path from "node:path";
+import { renameWithRetry } from "./fsutil.js";
 import { isSafeAccountId } from "./ids.js";
 
 export const LEGACY_DIR = "notifications";
@@ -33,11 +34,15 @@ export function legacyUnread(dataDir: string, uuid: string, cursor: number): Map
   return out;
 }
 
-/** 다 옮긴 뒤 폴더 이름을 바꾼다 — 이 이름이 바뀌어야 옮기기가 끝난 것이다. */
+/** 다 옮긴 뒤 폴더 이름을 바꾼다. 빈 폴더(옛 버전은 켜지기만 해도 만든다)는 보관하지 않고 없앤다. */
 export function retireLegacy(dataDir: string): void {
   const src = path.join(dataDir, LEGACY_DIR);
   if (!fs.existsSync(src)) return;
+  if (fs.readdirSync(src).length === 0) {
+    fs.rmdirSync(src);
+    return;
+  }
   let dest = path.join(dataDir, LEGACY_DONE_DIR);
   for (let n = 2; fs.existsSync(dest); n++) dest = path.join(dataDir, `${LEGACY_DONE_DIR}-${n}`);
-  fs.renameSync(src, dest);
+  renameWithRetry(src, dest);
 }
