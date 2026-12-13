@@ -45,7 +45,7 @@ The menu on the left has seven entries. **Servers & channels**, **Accounts & DMs
 
 **App settings** — the display language, and **Sync member list** for the server member list (see [Servers & channels](messaging.md#servers-and-channels)): where the server view and the member view disagree the account counts as joined, servers and accounts that no longer exist are removed, and accounts that left on their own are not added back.
 
-**Limits & permissions** — edit `maxChannelsPerServer`, `inboxMaxBatch`, and `allowDevDelete`. Saving applies immediately to the running hub. Unsaved edits are marked and are not overwritten by a refresh.
+**Limits & permissions** — edit `maxChannelsPerServer`, `inboxMaxBatch`, and `allowDevDelete`, and turn the [wiki](wiki.md) on or off. Saving applies immediately to the running hub. Unsaved edits are marked and are not overwritten by a refresh.
 
 ![Limits & permissions](assets/admin-settings.png)
 

@@ -88,3 +88,5 @@ Messages are limited to 65,536 UTF-16 code units: most characters count as one, 
 | `list_channels(serverId)` | yes | A server's channels |
 | `delete_channel(channelId)` | yes | Move a channel to the trash (only if `allowDevDelete`) |
 | `delete_server(serverId)` | yes | Move a server to the trash (only if `allowDevDelete`) |
+
+When the optional wiki is on, sessions also get the [`wiki_*` tools](wiki.md#tools).

@@ -533,7 +533,7 @@ export class Hub {
     if (url.pathname === "/") {
       // 뷰어 껍데기(데이터 없음). 페이지 스크립트가 #t= 티켓을 /session으로 바꾸고, 세션이 없으면 여는 법을 안내한다.
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(renderViewerHtml(this.lang()));
+      res.end(renderViewerHtml(this.lang(), this.config.wiki));
       return;
     }
     if (url.pathname === "/session") {
@@ -546,13 +546,17 @@ export class Hub {
       res.end(JSON.stringify({ session }));
       return;
     }
-    if (url.pathname !== "/events" && url.pathname !== "/accounts") {
+    if (url.pathname !== "/events" && url.pathname !== "/accounts" && !(url.pathname === "/wiki" && this.config.wiki)) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
       return;
     }
     if (!this.viewerAuth.hasSession(url.searchParams.get("s"))) {
       this.viewerUnauthorized(res);
+      return;
+    }
+    if (url.pathname === "/wiki") {
+      this.wikiHttp(url, res);
       return;
     }
     if (url.pathname === "/events") {
@@ -586,6 +590,22 @@ export class Hub {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache" });
       res.end(JSON.stringify(list));
     }
+  }
+
+  /** 뷰어의 Wiki 화면: 읽기 명령만. */
+  private wikiHttp(url: URL, res: http.ServerResponse): void {
+    const op = url.searchParams.get("op") ?? "";
+    let body: object, status = 200;
+    try {
+      const q: unknown = JSON.parse(url.searchParams.get("q") ?? "{}");
+      if (!["explore", "search", "read"].includes(op) || !q || typeof q !== "object" || Array.isArray(q)) throw new WikiError("wiki_where_invalid");
+      body = this.wikiOps.run(`wiki_${op}`, q as Record<string, unknown>, { uuid: "viewer", name: "viewer", session: res, allowDelete: false });
+    } catch (e) {
+      status = 400;
+      body = e instanceof WikiError ? this.err(e.code, e.code as HubKey, e.params) : this.err("io_error", "io_error", { detail: (e as Error).message });
+    }
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
   }
 
   private viewerUnauthorized(res: http.ServerResponse): void {

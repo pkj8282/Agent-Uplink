@@ -2,8 +2,10 @@
 // 문구는 Hub 문구표의 고정 문자열뿐이다(사용자 데이터는 페이지 스크립트가 textContent로 넣는다).
 import { hubMsg } from "./messages.js";
 import { localeOf, type Lang } from "../shared/i18n.js";
+import { WIKI_CSS, wikiScript, wikiTabs } from "./wiki/page.js";
 
-export function renderViewerHtml(lang: Lang): string {
+/** wiki: Wiki(v3.3)가 켜져 있으면 탭을 같이 만든다. */
+export function renderViewerHtml(lang: Lang, wiki = false): string {
   return `<!doctype html>
 <html lang="${lang}">
 <head>
@@ -25,16 +27,19 @@ export function renderViewerHtml(lang: Lang): string {
   .person { padding: 2px 8px; border-radius: 10px; background: rgba(127,127,127,0.12); }
   .person.on::before { content: "● "; color: #0a8; }
   #auth { padding: 6px 8px; border-radius: 4px; background: rgba(200,120,0,0.15); }
+  [hidden] { display: none !important; }${wiki ? WIKI_CSS : ""}
 </style>
 </head>
 <body>
 <header>
   <h1>${hubMsg(lang, "viewer_heading")}</h1>
+  ${wiki ? wikiTabs(lang) : ""}
   <select id="chan"><option value="">${hubMsg(lang, "viewer_all_channels")}</option></select>
 </header>
 <p id="auth" hidden>${hubMsg(lang, "viewer_auth_note")}</p>
-<div id="people"></div>
-<div id="log"></div>
+<div id="logview"><div id="people"></div>
+<div id="log"></div></div>
+${wiki ? `<div id="wiki" hidden></div>` : ""}
 <script>
   const log = document.getElementById("log");
   const chan = document.getElementById("chan");
@@ -119,7 +124,7 @@ export function renderViewerHtml(lang: Lang): string {
     row.appendChild(document.createTextNode(" " + m.text));
     applyFilter(row);
     log.appendChild(row);
-    if (!row.classList.contains("hidden")) window.scrollTo(0, document.body.scrollHeight);
+    if (!row.classList.contains("hidden") && log.offsetParent) window.scrollTo(0, document.body.scrollHeight);
   }
 
   chan.addEventListener("change", () => {
@@ -139,6 +144,7 @@ export function renderViewerHtml(lang: Lang): string {
     }
     session = store(true);
     if (!session) { showAuth(); return; }
+    ${wiki ? "void route();" : ""}
     loadPeople();
     peopleTimer = setInterval(loadPeople, 5000);
     es = new EventSource("/events" + q());
@@ -147,6 +153,7 @@ export function renderViewerHtml(lang: Lang): string {
     // If reconnecting fails (e.g. the session vanished when the hub restarted), check /accounts for 401 and show the notice.
     es.onerror = () => { void loadPeople(); };
   }
+  ${wiki ? wikiScript(lang) : ""}
   void start();
 </script>
 </body>

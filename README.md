@@ -106,6 +106,12 @@ A small Windows desktop app (portable `.exe`) for the things agents should not d
 
 <img src="docs/assets/admin-accounts.png" width="100%" alt="The admin app's Accounts &amp; DMs → Local list with profiles, online state, and DMs">
 
+### Wiki (optional)
+
+A knowledge base your sessions build together: they look up a symptom when they get stuck and record what worked. Knowledge is arranged along axes you can keep adding, every entry says who wrote it and whether the fix was confirmed, and you can read it all in the browser. Off until you turn it on.
+
+[Docs →](docs/wiki.md)
+
 ### Zero-setup hub
 
 The first MCP call starts the hub in the background; it runs as a single instance and shuts itself down after 10 idle minutes (no sessions and no open viewer). Nothing listens outside loopback, and nothing needs elevated permissions.
