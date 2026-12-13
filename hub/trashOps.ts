@@ -8,13 +8,15 @@ import type { MembershipStore } from "./memberships.js";
 import { DmStore } from "./dm.js";
 import { AccountStore } from "./accounts.js";
 import type { ReadState } from "./readState.js";
+import { WikiError, type WikiStore } from "./wiki/store.js";
 import { TrashStore, TrashMeta, isTrashId, isUuidLogName, parseAccountRecord } from "./trash.js";
 import { uniqueName } from "./names.js";
 import { NameConflict, RestoreReport } from "../shared/protocol.js";
 import { hubMsg, type HubKey } from "./messages.js";
 import type { Lang } from "../shared/i18n.js";
 
-export type TrashErrorCode = "trash_missing" | "trash_not_restorable" | "trash_bad_id" | "channel_limit" | "trash_busy" | "name_conflict" | "dm_member_missing" | "dm_exists";
+export type TrashErrorCode = "trash_missing" | "trash_not_restorable" | "trash_bad_id" | "channel_limit" | "trash_busy" | "name_conflict" | "dm_member_missing" | "dm_exists"
+  | "wiki_cell_taken" | "wiki_space_missing" | "wiki_item_missing" | "wiki_file_broken";
 export type RestoreResult =
   | { ok: true; report: RestoreReport }
   | { ok: false; code: TrashErrorCode; key: HubKey; params?: object; conflicts?: NameConflict[] };
@@ -32,6 +34,7 @@ export interface TrashDeps {
   readState: ReadState;
   trash: TrashStore;
   maxChannelsPerServer: () => number;
+  wiki: WikiStore;
   /** 콘솔 안내 언어. */
   lang: () => Lang;
   /** 통신 서버·채널(v3.0). 없으면 통신 항목은 다음 시작 때 마무리한다. */
@@ -168,6 +171,24 @@ export class TrashOps {
     return true;
   }
 
+  /** Wiki의 글·요소·아공간을 휴지통으로(v3.3). */
+  deleteWiki(uuid: string, by: By): boolean {
+    const pending = this.pendingDelete((m) => m.kind === "wiki" && m.wiki?.uuid === uuid);
+    if (pending?.files.includes("wiki.json")) {
+      this.finishDelete(pending);
+      return true;
+    }
+    const box = this.d.wiki.pack(uuid);
+    if (!box) return false;
+    const nodes = box.level === "content" ? [] : box.level === "item" ? [uuid] : [uuid, ...box.items.map((i) => i.uuid)];
+    const meta = this.d.trash.create("wiki", { deletedBy: by, name: box.level === "content" ? box.content.title : box.node.title, wiki: { uuid, nodes } });
+    this.d.trash.writeFile(meta.id, "wiki.json", JSON.stringify(box)); // 내용을 먼저 확보한 뒤에만 원래 파일을 지운다
+    meta.files.push("wiki.json");
+    this.d.trash.writeMeta(meta);
+    this.finishDelete(meta);
+    return true;
+  }
+
   deleteAccount(uuid: string, by: By): boolean {
     const pending = this.pendingDelete((m) => m.kind === "account" && m.account?.uuid === uuid);
     if (pending) {
@@ -290,6 +311,13 @@ export class TrashOps {
         accounts.removeDm(members[1], members[0]);
         break;
       }
+      case "wiki":
+        if (!meta.files.includes("wiki.json")) {
+          trash.remove(meta.id); // 내용을 담기 전에 꺼졌다 — 원래 파일이 그대로이므로 빈 항목만 치운다
+          return;
+        }
+        this.d.wiki.drop(meta.wiki!.uuid);
+        break;
       case "orphan": {
         const [sub, file] = meta.name.split("/");
         if ((sub === "servers" || sub === "dm") && file) {
@@ -358,6 +386,15 @@ export class TrashOps {
       const other = this.d.dm.findByPair(members[0], members[1]);
       if (other && other.channelId !== channelId) return fail("dm_exists", "dm_exists");
     }
+    if (meta.kind === "wiki") {
+      // 자리 검사와 되돌리기가 한 번에 된다(자리가 없으면 아무것도 바뀌지 않는다)
+      try {
+        return { ok: true, report: this.finishRestore(meta) };
+      } catch (e) {
+        if (e instanceof WikiError) return fail(e.code as TrashErrorCode, e.code as HubKey, e.params);
+        throw e;
+      }
+    }
     meta.state = "restoring";
     this.d.trash.writeMeta(meta);
     const report = this.finishRestore(meta);
@@ -369,6 +406,14 @@ export class TrashOps {
   private finishRestore(meta: TrashMeta): RestoreReport {
     const { trash, channels, dm, accounts, readState } = this.d;
     const report: RestoreReport = { renamed: [], dmsRestored: 0, dmsLeft: 0, itemRemoved: false };
+    if (meta.kind === "wiki") {
+      let box: unknown = null;
+      try { box = JSON.parse(trash.readFile(meta.id, "wiki.json") ?? "null"); } catch { /* unpack이 거절한다 */ }
+      this.d.wiki.unpack(box);
+      trash.remove(meta.id);
+      report.itemRemoved = true;
+      return report;
+    }
     if (meta.kind === "channel" || meta.kind === "server") {
       const servers = this.storeOf(meta);
       const conn = meta.area === "connection";

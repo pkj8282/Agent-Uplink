@@ -12,6 +12,9 @@ import { newNonce, isNonce, clientProof, hubProof, proofEquals } from "../shared
 import { ChannelStore } from "./channels.js";
 import { AccountStore } from "./accounts.js";
 import { ReadState } from "./readState.js";
+import { WikiError, WikiStore } from "./wiki/store.js";
+import { WikiOps } from "./wiki/ops.js";
+import type { WikiReply } from "../shared/wiki.js";
 import { LEGACY_DIR, legacyUnread, retireLegacy } from "./legacyInbox.js";
 import { DmStore } from "./dm.js";
 import { ServerStore } from "./servers.js";
@@ -105,6 +108,9 @@ export class Hub {
   protected security!: SecurityLog;
   /** 계정별 읽은 위치(v3.2) — 글은 채널 기록에만 있다. */
   protected readState!: ReadState;
+  /** Wiki(v3.3) — 꺼져 있어도 휴지통 복원을 위해 만들어 둔다(파일은 쓸 때만 생긴다). */
+  protected wiki!: WikiStore;
+  private wikiOps!: WikiOps;
   protected dm!: DmStore;
   protected servers!: ServerStore;
   /** 서버 참가자 종합 리스트(v3.1.1) — 계정·서버와 따로 된 저장소. */
@@ -227,6 +233,12 @@ export class Hub {
       },
     });
     this.trash = new TrashStore({ dir: this.opts.dataDir });
+    this.wiki = new WikiStore({ dataDir: this.opts.dataDir, guard });
+    this.wikiOps = new WikiOps({
+      store: this.wiki,
+      guard: (s, field, account, keepLineBreaks) => guard(s, { source: "request", where: "wiki", field, account, keepLineBreaks }),
+      remove: (uuid) => this.trashOps.deleteWiki(uuid, "mcp"),
+    });
     this.trashOps = new TrashOps({
       dataDir: this.opts.dataDir, servers: this.servers, dm: this.dm, accounts: this.accounts,
       channels: this.channels, readState: this.readState, trash: this.trash,
@@ -234,6 +246,7 @@ export class Hub {
       lang: () => this.lang(),
       comms: () => this.conn.trashDeps(),
       memberships: this.memberships,
+      wiki: this.wiki,
     });
     // 크래시로 중단된 삭제·복원을 먼저 마무리한다 — 이후 DM 재조정이 삭제 중이던 계정을 되살리지 않도록.
     this.trashOps.recoverPending();
@@ -1200,6 +1213,10 @@ export class Hub {
           reply(this.err("config_dev_delete_invalid", "config_dev_delete_invalid"));
           return;
         }
+        if (patch.wiki !== undefined && typeof patch.wiki !== "boolean") {
+          reply(this.err("config_wiki_invalid", "config_wiki_invalid"));
+          return;
+        }
         if (patch.language !== undefined && patch.language !== "ko" && patch.language !== "en") {
           reply(this.err("config_language_invalid", "config_language_invalid"));
           return;
@@ -1207,6 +1224,7 @@ export class Hub {
         if (patch.maxChannelsPerServer !== undefined) this.config.maxChannelsPerServer = patch.maxChannelsPerServer;
         if (patch.inboxMaxBatch !== undefined) this.config.inboxMaxBatch = patch.inboxMaxBatch;
         if (patch.allowDevDelete !== undefined) this.config.allowDevDelete = patch.allowDevDelete;
+        if (patch.wiki !== undefined) this.config.wiki = patch.wiki as boolean; // 위에서 검증함
         if (patch.language !== undefined) this.config.language = patch.language as "ko" | "en"; // 위에서 검증함
         saveConfig(this.opts.dataDir, this.config);
         reply({ ok: true, config: { ...this.config } });
@@ -1267,7 +1285,10 @@ export class Hub {
       case "admin_empty_trash": {
         if (!adminAuth()) return;
         const gone = this.trashChannelIds();
+        const wikiGone = this.trashWikiNodes();
         const removed = this.trash.empty();
+        const left = new Set(this.trashWikiNodes());
+        this.wiki.dropHistory(wikiGone.filter((u) => !left.has(u)));
         // 되살릴 길이 없어진 채널의 읽은 위치도 지운다
         for (const id of this.trashChannelIds()) gone.delete(id);
         for (const id of this.channels.ids()) gone.delete(id);
@@ -1277,6 +1298,11 @@ export class Hub {
       }
 
       default:
+        if ((req as { op: string }).op.startsWith("wiki_")) {
+          const uuid = needLogin();
+          if (uuid) reply(this.runWiki(req as unknown as { op: string } & Record<string, unknown>, uuid, state));
+          return;
+        }
         if (req.op.startsWith("admin_conn_")) {
           if (!adminAuth()) return;
           void this.connAdmin(req as unknown as { op: string } & Record<string, unknown>).then((r) => reply(r));
@@ -1438,6 +1464,25 @@ export class Hub {
     if (this.channels.lastSeq(ch.id) === 0) return;
     // 안 읽은 글이 있을 수 있으니 깨운다 — 지금 진행 중인 일(서버 복원은 채널을 올린 다음 참가자 명단을 되돌림)이 끝난 뒤에.
     setImmediate(() => { if (!this.stopped) for (const uuid of [...this.waiters.keys()]) this.wake(uuid); });
+  }
+
+  private runWiki(q: { op: string } & Record<string, unknown>, uuid: string, session: object): Omit<Response, "id"> {
+    if (!this.config.wiki) return this.err("wiki_disabled", "wiki_disabled");
+    const acc = this.accounts.get(uuid)!;
+    // 다른 PC와 대화하는 계정은 막는다 — 남의 PC에서 온 글이 섞이거나 내용이 새어 나가지 않게.
+    if (acc.area === "connection") return this.err("wiki_local_only", "wiki_local_only");
+    try {
+      return { ok: true, wiki: this.wikiOps.run(q.op, q, { uuid, name: acc.name, session, allowDelete: this.config.allowDevDelete }) };
+    } catch (e) {
+      if (!(e instanceof WikiError)) throw e;
+      const wiki = (e as { wiki?: WikiReply }).wiki;
+      return { ...this.err(e.code, e.code as HubKey, e.params), ...(wiki ? { wiki } : {}) };
+    }
+  }
+
+  /** 휴지통에 있는 Wiki 요소·아공간. */
+  private trashWikiNodes(): string[] {
+    return this.trash.list().flatMap((t) => (t.kind === "wiki" ? this.trash.readMeta(t.id)?.wiki?.nodes ?? [] : []));
   }
 
   /** 휴지통에 있는(되살릴 수 있는) 채널 id. 서버를 주면 그 서버 것만. */

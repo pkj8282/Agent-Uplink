@@ -294,8 +294,9 @@ export class WikiStore {
     return node;
   }
 
-  private fresh(c: NewContent, by: Author): WikiContent {
-    return { uuid: randomUUID(), rev: 1, title: c.title, body: c.body, by: by.uuid, byName: by.name, at: Date.now() };
+  private fresh(c: NewContent, by: Author, how?: string): WikiContent {
+    const at = Date.now();
+    return { uuid: randomUUID(), rev: 1, title: c.title, body: c.body, by: by.uuid, byName: by.name, at, ...(how !== undefined ? { confirmed: { how, by: by.uuid, byName: by.name, at } } : {}) };
   }
 
   private axis(a: NewAxis): WikiAxis {
@@ -330,7 +331,7 @@ export class WikiStore {
   }
 
   /** 축을 뒤에 붙인다. 요소 파일은 건드리지 않는다(없는 축 = 0번). */
-  extendAxes(space: string, axes: NewAxis[], _by: Author): WikiSpace {
+  extendAxes(space: string, axes: NewAxis[]): WikiSpace {
     if (!axes.length) throw new WikiError("wiki_axes_empty");
     this.mustSpace(space);
     const e = this.writable(space) as SpaceEntry;
@@ -344,18 +345,18 @@ export class WikiStore {
     return this.replace(e, { ...e.node, rev: e.node.rev + 1, axes: e.node.axes.map((a, i) => ({ ...a, values: [...a.values, ...values.filter((v) => v.axis === i).map((v) => ({ name: v.name, note: v.note }))] })) });
   }
 
-  createItem(space: string, at: readonly number[], x: { title: string; summary: string }, content: NewContent, by: Author): WikiItem {
+  createItem(space: string, at: readonly number[], x: { title: string; summary: string }, content: NewContent, by: Author, how?: string): WikiItem {
     const s = this.mustSpace(space);
     const coord = parseCoord(at, s.node.axes.length);
     if (!coord) throw new WikiError("wiki_coord_invalid", { dims: s.node.axes.length });
-    const node: WikiItem = { kind: "item", uuid: randomUUID(), rev: 1, title: x.title, summary: x.summary, at: coord, contents: [this.fresh(content, by)] };
+    const node: WikiItem = { kind: "item", uuid: randomUUID(), rev: 1, title: x.title, summary: x.summary, at: coord, contents: [this.fresh(content, by, how)] };
     this.putItem(space, node);
     return node;
   }
 
-  addContent(node: string, content: NewContent, by: Author): WikiContent {
+  addContent(node: string, content: NewContent, by: Author, how?: string): WikiContent {
     const e = this.writable(node);
-    const c = this.fresh(content, by);
+    const c = this.fresh(content, by, how);
     this.replace(e, { ...e.node, contents: [...e.node.contents, c] });
     return c;
   }
@@ -389,7 +390,7 @@ export class WikiStore {
   }
 
   /** 요소·아공간의 제목·설명·좌표. */
-  editNode(uuid: string, rev: number, x: { title?: string; summary?: string; at?: readonly number[] }, _by: Author): WikiNode {
+  editNode(uuid: string, rev: number, x: { title?: string; summary?: string; at?: readonly number[] }): WikiNode {
     const e = this.writable(uuid);
     if (e.node.rev !== rev) throw new WikiError("wiki_rev_conflict", { rev: e.node.rev });
     const base = { rev: rev + 1, title: x.title ?? e.node.title, summary: x.summary ?? e.node.summary };

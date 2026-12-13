@@ -60,22 +60,22 @@ test("축 늘리기: 요소 파일은 한 글자도 안 바뀌고 새 축의 0�
   const { dir, s, space, bug } = setup();
   const f = path.join(dir, "wiki", tree(dir).find((x) => x.includes("/"))!);
   const before = fs.readFileSync(f, "utf8"), mtime = fs.statSync(f).mtimeMs;
-  s.extendAxes(space.uuid, [{ name: "날짜", values: [{ name: "12-12" }] }, {}], A);
+  s.extendAxes(space.uuid, [{ name: "날짜", values: [{ name: "12-12" }] }, {}]);
   assert.equal(fs.readFileSync(f, "utf8"), before);
   assert.equal(fs.statSync(f).mtimeMs, mtime);
   const r = open(dir);
   assert.equal(r.space(space.uuid)!.axes.length, 4);
   assert.equal(new Set(r.space(space.uuid)!.axes.map((a) => a.id)).size, 4, "축마다 다른 id");
   assert.equal(r.cube(space.uuid).get([1, 0, 0, 0])?.uuid, bug.uuid);
-  assert.throws(() => s.extendAxes(space.uuid, [], A), code("wiki_axes_empty"));
+  assert.throws(() => s.extendAxes(space.uuid, []), code("wiki_axes_empty"));
 });
 
 test("찬 칸에는 새 요소를 못 만들고, 찬 칸으로 못 옮긴다", () => {
   const { dir, s, space, bug } = setup();
   assert.throws(() => s.createItem(space.uuid, [1], { title: "또", summary: "" }, { title: "x", body: "y" }, B), code("wiki_cell_taken"));
   const other = s.createItem(space.uuid, [2], { title: "저장 버그", summary: "" }, { title: "x", body: "y" }, B);
-  assert.throws(() => s.editNode(other.uuid, other.rev, { at: [1, 0] }, B), code("wiki_cell_taken"));
-  const moved = s.editNode(other.uuid, other.rev, { at: [0, 1] }, B);
+  assert.throws(() => s.editNode(other.uuid, other.rev, { at: [1, 0] }), code("wiki_cell_taken"));
+  const moved = s.editNode(other.uuid, other.rev, { at: [0, 1] });
   assert.equal(moved.uuid, other.uuid, "옮겨도 같은 요소");
   assert.equal(open(dir).cube(space.uuid).get([0, 1])?.uuid, other.uuid);
   assert.equal(s.cube(space.uuid).get([2]), undefined);
@@ -89,7 +89,7 @@ test("동시에 고치기: 늦은 쪽은 거절되고 앞선 글이 남는다", 
   assert.equal(c1.rev, c0.rev + 1);
   assert.throws(() => s.editContent(c0.uuid, c0.rev, { body: "B가 덮음" }, B), code("wiki_rev_conflict"));
   assert.equal(s.content(c0.uuid)!.content.body, "A가 고침");
-  assert.throws(() => s.editNode(bug.uuid, 99, { title: "x" }, B), code("wiki_rev_conflict"));
+  assert.throws(() => s.editNode(bug.uuid, 99, { title: "x" }), code("wiki_rev_conflict"));
 });
 
 test("확인됨: 본문을 고치면 풀리고, 같이 적으면 유지. 제목만 바꾸면 그대로", () => {
@@ -117,8 +117,8 @@ test("옛 내용이 남는다: 고치기 전 글을 순서대로 볼 수 있다(
 
 test("제목을 바꾸면 파일·폴더 이름도 바뀐다", () => {
   const { dir, s, space, bug } = setup();
-  s.editNode(bug.uuid, bug.rev, { title: "싸움: 버그?" }, A);
-  s.editNode(space.uuid, space.rev, { title: "새 지식집" }, A);
+  s.editNode(bug.uuid, bug.rev, { title: "싸움: 버그?" });
+  s.editNode(space.uuid, space.rev, { title: "새 지식집" });
   assert.deepEqual(tree(dir), [`새 지식집 (${short(space.uuid)}).md`, `새 지식집 (${short(space.uuid)})/싸움_ 버그_ (${short(bug.uuid)}).md`].sort());
   assert.deepEqual(open(dir).problems(), []);
 });
@@ -127,7 +127,7 @@ test("이름을 못 바꿔도 동작하고, 다음 시작 때 맞춘다", () => 
   const { dir, s, space, bug } = setup();
   const real = fs.renameSync;
   fs.renameSync = ((a: string, b: string) => { if (String(b).endsWith(".md") && String(a).endsWith(".md")) throw Object.assign(new Error("x"), { code: "EBUSY" }); return real(a, b); }) as typeof fs.renameSync;
-  try { s.editNode(bug.uuid, bug.rev, { title: "바뀐 제목" }, A); } finally { fs.renameSync = real; }
+  try { s.editNode(bug.uuid, bug.rev, { title: "바뀐 제목" }); } finally { fs.renameSync = real; }
   assert.ok(tree(dir).some((f) => f.includes("전투 버그 (")), "옛 이름으로 남음");
   assert.equal(s.node(bug.uuid)!.title, "바뀐 제목");
   const r = open(dir);

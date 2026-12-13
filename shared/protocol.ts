@@ -1,4 +1,6 @@
 // v2 프로토콜 상수와 타입.
+import type { WikiReply } from "./wiki.js";
+
 export const MAGIC = "agent-uplink";
 export const PROTOCOL_VERSION = 3;
 export const DEFAULT_TCP_PORT = 47800;
@@ -76,7 +78,7 @@ export interface AccountStatus {
 
 export interface TrashItemInfo {
   id: string;
-  kind: "channel" | "server" | "account" | "orphan" | "dm";
+  kind: "channel" | "server" | "account" | "orphan" | "dm" | "wiki";
   name: string;
   serverName?: string;
   deletedAt: number;
@@ -142,7 +144,7 @@ export type Request =
   | { op: "delete_channel"; id: number; channelId: string }
   | { op: "delete_server"; id: number; serverId: string }
   | { op: "admin_snapshot"; id: number; token: string }
-  | { op: "admin_set_config"; id: number; token: string; patch: { maxChannelsPerServer?: number; allowDevDelete?: boolean; inboxMaxBatch?: number; language?: unknown } }
+  | { op: "admin_set_config"; id: number; token: string; patch: { maxChannelsPerServer?: number; allowDevDelete?: boolean; inboxMaxBatch?: number; wiki?: unknown; language?: unknown } }
   | { op: "admin_delete_channel"; id: number; token: string; channelId: string }
   | { op: "admin_delete_server"; id: number; token: string; serverId: string }
   | { op: "admin_delete_account"; id: number; token: string; uuid: string }
@@ -173,7 +175,7 @@ export interface Response {
   servers?: { serverId: string; name: string; channelCount: number; area?: "connection"; remote?: { spaceName: string; hubUser: string }; joined?: boolean }[]; // list_servers
   changed?: boolean; // join_server·leave_server: 새로 참가했거나 빠졌으면 true(v3.1.1)
   channels?: { channelId: string; name: string }[]; // list_channels
-  config?: { maxChannelsPerServer: number; allowDevDelete: boolean; inboxMaxBatch: number }; // admin_snapshot/set_config
+  config?: { maxChannelsPerServer: number; allowDevDelete: boolean; inboxMaxBatch: number; wiki?: boolean }; // admin_snapshot/set_config
   snapshotServers?: { id: string; name: string; channels: { id: string; name: string }[] }[]; // admin_snapshot
   snapshotAccounts?: { uuid: string; name: string; description: string; online: boolean }[]; // admin_snapshot
   snapshotDms?: { channelId: string; members: string[]; label: string }[]; // admin_snapshot
@@ -189,6 +191,7 @@ export interface Response {
   addedServers?: number; // admin_sync_memberships
   restored?: RestoreReport; // admin_restore_trash
   removed?: number; // admin_empty_trash
+  wiki?: WikiReply; // wiki_*(v3.3)
   error?: string;
   code?: string; // 관리 앱이 문구로 바꾸는 오류 코드(휴지통 op)
   conflicts?: NameConflict[]; // admin_restore_trash: code=name_conflict
