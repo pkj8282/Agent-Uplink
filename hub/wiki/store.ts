@@ -17,7 +17,7 @@ export class WikiError extends Error {
 }
 
 export interface Author { uuid: string; name: string }
-export interface NewContent { title: string; body: string }
+export interface NewContent { title: string; body: string; also?: readonly (readonly number[])[] }
 export interface NewAxis { name?: string; note?: string; values?: WikiValue[] }
 export interface WikiProblem { file: string; reason: "broken" | "duplicate_uuid" | "same_cell" | "no_space" }
 /** 휴지통에 넣는 모양. */
@@ -296,7 +296,7 @@ export class WikiStore {
 
   private fresh(c: NewContent, by: Author, how?: string): WikiContent {
     const at = Date.now();
-    return { uuid: randomUUID(), rev: 1, title: c.title, body: c.body, by: by.uuid, byName: by.name, at, ...(how !== undefined ? { confirmed: { how, by: by.uuid, byName: by.name, at } } : {}) };
+    return { uuid: randomUUID(), rev: 1, title: c.title, body: c.body, by: by.uuid, byName: by.name, at, ...(how !== undefined ? { confirmed: { how, by: by.uuid, byName: by.name, at } } : {}), ...(c.also?.length ? { also: c.also } : {}) };
   }
 
   private axis(a: NewAxis): WikiAxis {
@@ -323,9 +323,9 @@ export class WikiStore {
     this.index(node);
   }
 
-  createSpace(x: { title: string; summary: string; axes: NewAxis[]; promise: NewContent }, by: Author): WikiSpace {
+  createSpace(x: { title: string; summary: string; axes: NewAxis[]; promise: NewContent; view?: readonly number[] }, by: Author): WikiSpace {
     if (!x.promise.title.trim() || !x.promise.body.trim()) throw new WikiError("wiki_promise_required");
-    const node: WikiSpace = { kind: "space", uuid: randomUUID(), rev: 1, title: x.title, summary: x.summary, axes: x.axes.map((a) => this.axis(a)), contents: [this.fresh(x.promise, by)] };
+    const node: WikiSpace = { kind: "space", uuid: randomUUID(), rev: 1, title: x.title, summary: x.summary, axes: x.axes.map((a) => this.axis(a)), ...(x.view ? { view: x.view } : {}), contents: [this.fresh(x.promise, by)] };
     this.putSpace(node);
     return node;
   }
@@ -362,21 +362,22 @@ export class WikiStore {
   }
 
   /** 글 고치기. confirmed: 문자열 = 확인함(무엇을 해 봤는지), null = 확인 취소, 생략 = 본문이 바뀌면 풀리고 아니면 그대로. */
-  editContent(uuid: string, rev: number, x: { title?: string; body?: string; confirmed?: string | null }, by: Author): WikiContent {
+  editContent(uuid: string, rev: number, x: { title?: string; body?: string; confirmed?: string | null; also?: readonly (readonly number[])[] }, by: Author): WikiContent {
     const owner = this.contentMap.get(uuid);
     if (owner === undefined) throw new WikiError("wiki_not_found", { id: uuid });
     const e = this.writable(owner);
     const old = e.node.contents.find((c) => c.uuid === uuid);
     if (!old) throw new WikiError("wiki_not_found", { id: uuid });
     if (old.rev !== rev) throw new WikiError("wiki_rev_conflict", { rev: old.rev });
-    const { confirmed: was, ...rest } = old;
+    const { confirmed: was, also: had, ...rest } = old;
+    const also = x.also ?? had;
     const touched = (x.title !== undefined && x.title !== old.title) || (x.body !== undefined && x.body !== old.body);
     const confirmed = typeof x.confirmed === "string" ? { how: x.confirmed, by: by.uuid, byName: by.name, at: Date.now() }
       : x.confirmed === null || (x.body !== undefined && x.body !== old.body) ? undefined : was;
     const next: WikiContent = {
       ...rest, rev: old.rev + 1, title: x.title ?? old.title, body: x.body ?? old.body,
       ...(touched ? { by: by.uuid, byName: by.name, at: Date.now() } : {}), // 확인 표시만 바꾸면 쓴 사람은 그대로
-      ...(confirmed ? { confirmed } : {}),
+      ...(confirmed ? { confirmed } : {}), ...(also?.length ? { also } : {}),
     };
     this.keep(owner, old);
     this.replace(e, { ...e.node, contents: e.node.contents.map((c) => (c.uuid === uuid ? next : c)) });
@@ -390,11 +391,11 @@ export class WikiStore {
   }
 
   /** 요소·아공간의 제목·설명·좌표. */
-  editNode(uuid: string, rev: number, x: { title?: string; summary?: string; at?: readonly number[] }): WikiNode {
+  editNode(uuid: string, rev: number, x: { title?: string; summary?: string; at?: readonly number[]; view?: readonly number[] }): WikiNode {
     const e = this.writable(uuid);
     if (e.node.rev !== rev) throw new WikiError("wiki_rev_conflict", { rev: e.node.rev });
     const base = { rev: rev + 1, title: x.title ?? e.node.title, summary: x.summary ?? e.node.summary };
-    if (x.at === undefined) return this.replace(e, { ...e.node, ...base });
+    if (x.at === undefined) return this.replace(e, { ...e.node, ...base, ...(x.view && e.node.kind === "space" ? { view: x.view } : {}) });
     if (e.node.kind !== "item") throw new WikiError("wiki_coord_invalid", { dims: 0 });
     const cube = this.mustSpace((e as ItemEntry).space).cube;
     const at = parseCoord(x.at, cube.dims);

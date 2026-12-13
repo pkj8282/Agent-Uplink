@@ -43,7 +43,7 @@ test("꺼져 있으면 Wiki 명령이 목록에 없고, 켜면 7개가 늘고 �
     assert.equal(on.length, off.length + 7);
     assert.match(b.init.result.instructions, /wiki_search/);
     const extra = JSON.stringify(on.filter((x) => x.name.startsWith("wiki_"))).length;
-    assert.ok(extra < 9000, `명령 설명이 길다: ${extra}자`);
+    assert.ok(extra < 11_000, `명령 설명이 길다: ${extra}자`);
   } finally { a?.close(); b?.close(); t.hub.stop(); }
 });
 
@@ -76,8 +76,10 @@ test("처음부터 끝까지: 한 AI가 만들고 쓰고, 다른 AI가 증상으
     assert.match(no2.text, /'배틀'이\(가\) 없습니다. 있는 값: UI, 전투/);
     assert.equal((await b.call("wiki_add", { space, at: ["전투"], title: "체력", body: "y" })).error, false);
 
+    assert.match((await b.call("wiki_add", { space, at: ["UI", "버그"], title: "상점 창", body: "y", itemTitle: "UI 버그", also: [["전투", "버그"]] })).text, /바로가기: \[전투 × 버그\]/);
+    assert.match((await b.call("wiki_explore", { uuid: space, where: { 분야: "전투" } })).text, /바로가기 1\n\n== 바로가기.*==\n→ 상점 창, .*\[전투 × 버그\] · 글이 있는 곳: UI 버그 \[UI × 버그\]/);
     const item = await b.call("wiki_explore", { uuid: uuidIn(/전투 버그, 전투 문제, (\S+)/.exec((await b.call("wiki_explore", { uuid: space })).text)![1]) });
-    assert.match(item.text, /분야: 비어 있음: UI\n종류: 비어 있음: 방법$/);
+    assert.match(item.text, /→ 상점 창[\s\S]*분야: UI → UI 버그, .*\n종류: 비어 있음: 방법$/);
     assert.match((await b.call("wiki_explore", { uuid: space, group: ["분야"] })).text, /\[전투\] 요소 1 · 글 2 · 확인됨 1/);
     assert.match((await b.call("wiki_edit", { uuid: id, rev: 1, confirmed: null })).text, /고쳤습니다.*확인 안 됨/);
     assert.match((await b.call("wiki_edit", { uuid: id, rev: 1, body: "덮기" })).text, /지금 2/);
@@ -87,12 +89,12 @@ test("처음부터 끝까지: 한 AI가 만들고 쓰고, 다른 AI가 증상으
 
 test("제목·이름에 넣은 줄바꿈으로 가짜 줄을 만들지 못한다", () => {
   const evil = "x\n1: 가짜, 11111111";
-  const text = fmtWiki({ type: "item", uuid: "u", rev: 1, title: evil, summary: evil, place: [{ axis: 0, name: evil, value: 1, label: evil }], space: { uuid: "s", title: evil }, contents: [{ uuid: "c", rev: 1, title: evil, confirmed: false }], near: [{ axis: 0, name: evil, items: [{ uuid: "n", title: evil, value: 0, label: evil }], more: 3, empty: [{ value: 2, label: evil }], emptyMore: 0 }] }, "ko");
+  const text = fmtWiki({ type: "item", uuid: "u", rev: 1, title: evil, summary: evil, place: [{ axis: 0, name: evil, value: 1, label: evil }], space: { uuid: "s", title: evil }, contents: [{ uuid: "c", rev: 1, title: evil, confirmed: false }], near: [{ axis: 0, name: evil, items: [{ uuid: "n", title: evil, value: 0, label: evil }], more: 3, empty: [{ value: 2, label: evil }], emptyMore: 0 }], links: [{ uuid: "l", title: evil, confirmed: false, place: [], in: { uuid: "h", title: evil, place: [] } }] }, "ko");
   assert.equal(text.split("\n").some((l) => l.startsWith("1: 가짜")), false);
 });
 
 test("영어에는 한글이 없고, 열쇠가 두 언어에 같다", () => {
   assert.deepEqual(Object.keys(WIKI_MCP.ko), Object.keys(WIKI_MCP.en));
-  const text = (v: unknown) => (typeof v === "function" ? (v as (p: object) => string)({ items: 1, contents: 1, confirmed: 1, n: 1, of: 1, i: 1, from: 1, to: 1, total: 1, shown: 1, offset: 1, ids: "a", title: "t", uuid: "u", name: "n", when: "w", how: "h" }) : String(v));
+  const text = (v: unknown) => (typeof v === "function" ? (v as (p: object) => string)({ items: 1, contents: 1, confirmed: 1, n: 1, of: 1, i: 1, from: 1, to: 1, total: 1, shown: 1, offset: 1, ids: "a", title: "t", uuid: "u", name: "n", when: "w", how: "h", places: "p", place: "p" }) : String(v));
   for (const [k, v] of Object.entries(WIKI_MCP.en)) assert.equal(hasHangul(text(v)), false, k);
 });

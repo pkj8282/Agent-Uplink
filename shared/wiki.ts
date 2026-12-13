@@ -10,6 +10,10 @@ export const WIKI_READ_CHARS = 60_000;
 export const WIKI_PROMISE_CHARS = 4_000;
 export const WIKI_PAGE = 100;
 export const WIKI_SEARCH_MAX = 10;
+/** 글 하나에 달 수 있는 바로가기 수. */
+export const WIKI_ALSO_MAX = 10;
+/** 둘러보기 한 번에 보여 주는 바로가기 수. */
+export const WIKI_LINKS_MAX = 50;
 
 /** 축 값 하나. 순서가 곧 번호(0부터). 이름은 없어도 된다. */
 export interface WikiValue { name?: string; note?: string }
@@ -27,11 +31,13 @@ export interface WikiContent {
   byName: string;
   at: number;
   confirmed?: WikiConfirmed;
+  /** 바로가기를 둔 다른 칸들(끝의 0을 뗀 좌표). 글은 여기 한 곳에만 있다. */
+  also?: readonly (readonly number[])[];
 }
 
 interface WikiNodeBase { uuid: string; rev: number; title: string; summary: string; contents: readonly WikiContent[] }
 /** 아공간. contents = 이 아공간을 어떻게 쓸지의 약속. */
-export interface WikiSpace extends WikiNodeBase { kind: "space"; axes: readonly WikiAxis[] }
+export interface WikiSpace extends WikiNodeBase { kind: "space"; axes: readonly WikiAxis[]; /** 사람이 볼 때 처음 보여 줄 [세로축, 가로축]. */ view?: readonly number[] }
 /** 요소. at = 끝의 0을 뗀 좌표. contents = 글들. */
 export interface WikiItem extends WikiNodeBase { kind: "item"; at: readonly number[] }
 export type WikiNode = WikiSpace | WikiItem;
@@ -39,22 +45,26 @@ export type WikiNode = WikiSpace | WikiItem;
 // ───── Hub 응답(Response.wiki) — MCP가 글로 바꾼다 ─────
 /** 좌표 한 자리. 이름이 없으면 번호만. */
 export interface WikiPlace { axis: number; name?: string; value: number; label?: string }
-export interface WikiCount { items: number; contents: number; confirmed: number }
+/** links = 다른 칸에 있는 글을 가리키는 바로가기(글 수에는 넣지 않는다). */
+export interface WikiCount { items: number; contents: number; confirmed: number; links?: number }
+export interface WikiLink { uuid: string; title: string; confirmed: boolean; place: WikiPlace[]; in: { uuid: string; title: string; place: WikiPlace[] } }
 export interface WikiContentInfo { uuid: string; rev: number; title: string; confirmed: boolean; body?: string }
 export interface WikiNear { axis: number; name?: string; items: { uuid: string; title: string; value: number; label?: string }[]; more: number; empty: { value: number; label?: string }[]; emptyMore: number }
 export interface WikiPart {
   uuid: string; rev: number; title: string; body: string; byName: string; at: number; confirmed?: { how: string; byName: string; at: number };
   in: { uuid: string; title: string; place: WikiPlace[] };
+  also?: WikiPlace[][];
 }
 export type WikiReply =
   | { type: "spaces"; spaces: ({ uuid: string; title: string; summary: string; axes: WikiAxis[] } & WikiCount)[]; problems: number }
   | {
-    type: "space"; uuid: string; rev: number; title: string; summary: string; axes: WikiAxis[]; promise: WikiContentInfo[]; problems: number;
+    type: "space"; uuid: string; rev: number; title: string; summary: string; axes: WikiAxis[]; view?: number[]; promise: WikiContentInfo[]; problems: number;
+    links: WikiLink[]; linksMore: number;
     total: number; offset: number;
     items: ({ uuid: string; title: string; summary: string; place: WikiPlace[] } & Omit<WikiCount, "items">)[];
     groups?: ({ place: WikiPlace[] } & WikiCount)[];
   }
-  | { type: "item"; uuid: string; rev: number; title: string; summary: string; place: WikiPlace[]; space: { uuid: string; title: string }; contents: WikiContentInfo[]; near: WikiNear[] }
+  | { type: "item"; uuid: string; rev: number; title: string; summary: string; place: WikiPlace[]; space: { uuid: string; title: string }; contents: WikiContentInfo[]; links: WikiLink[]; near: WikiNear[] }
   | { type: "search"; words: number; total: number; hits: { uuid: string; title: string; confirmed: boolean; matched: number; snippet: string; in: { uuid: string; title: string; place: WikiPlace[] }; space: string }[] }
   | { type: "read"; parts: WikiPart[]; missing: string[]; rest: string[] }
-  | { type: "done"; what: "space" | "axes" | "content" | "item" | "edited" | "deleted"; uuid: string; rev?: number; title: string; place?: WikiPlace[]; item?: { uuid: string; title: string }; confirmed?: boolean };
+  | { type: "done"; what: "space" | "axes" | "content" | "item" | "edited" | "deleted"; uuid: string; rev?: number; title: string; place?: WikiPlace[]; item?: { uuid: string; title: string }; confirmed?: boolean; also?: WikiPlace[][] };

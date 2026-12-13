@@ -178,6 +178,59 @@ test("검색: 아공간과 축으로 좁힐 수 있다", async () => {
   } finally { h.stop(); }
 });
 
+test("바로가기: 글은 하나고 다른 칸에서도 보인다(사용자 결정)", async () => {
+  const h = await filled();
+  try {
+    const title = "상점 창을 열면 칼이 안 휘둘러짐";
+    const r = await w(h.a, "wiki_add", { ...add(h.space, ["UI", "버그"], title), also: [["전투", "버그"], ["전투", "방법"]] });
+    assert.deepEqual(r.also.map((p: any) => p.map((x: any) => x.label)), [["전투", "버그"], ["전투", "방법"]]);
+    const only = await w(h.b, "wiki_explore", { uuid: h.space, where: { 분야: "전투" } });
+    assert.deepEqual(only.items.map((i: any) => [i.title, i.contents, i.links]), [["전투 버그", 2, 1]], "글 수에는 안 들어가고 따로 센다");
+    assert.deepEqual(only.links.map((l: any) => [l.title, l.uuid, l.in.title, l.place.map((p: any) => p.label)]), [[title, r.uuid, "UI 버그", ["전투", "버그"]], [title, r.uuid, "UI 버그", ["전투", "방법"]]]);
+    assert.deepEqual((await w(h.b, "wiki_explore", { uuid: h.space })).links, [], "원래 칸이 같이 보이면 또 보여 주지 않는다");
+    const item = await w(h.b, "wiki_explore", { uuid: only.items[0].uuid });
+    assert.deepEqual(item.links.map((l: any) => [l.title, l.in.title]), [[title, "UI 버그"]]);
+    const g = (await w(h.b, "wiki_explore", { uuid: h.space, group: ["분야"] })).groups;
+    assert.deepEqual(g.map((x: any) => [x.place[0].label, x.contents, x.links]), [["UI", 2, 0], ["전투", 2, 1], ["저장", 1, 0]]);
+    assert.deepEqual((await w(h.b, "wiki_search", { query: "휘둘러짐", space: h.space, where: { 분야: "전투" } })).hits.map((x: any) => x.uuid), [r.uuid]);
+    assert.equal((await w(h.b, "wiki_search", { query: "휘둘러짐", space: h.space, where: { 분야: "저장" } })).total, 0);
+    // 고치면 어디서 봐도 고친 글. 바로가기만 바꾸면 확인됨은 그대로
+    let e = await w(h.a, "wiki_edit", { uuid: r.uuid, rev: r.rev, confirmed: "해 봄" });
+    e = await w(h.a, "wiki_edit", { uuid: r.uuid, rev: e.rev, also: [["저장"]] });
+    assert.equal(e.confirmed, true);
+    assert.deepEqual((await w(h.b, "wiki_explore", { uuid: h.space, where: { 분야: "저장" } })).links.map((l: any) => l.title), [title]);
+    assert.deepEqual((await w(h.b, "wiki_explore", { uuid: h.space, where: { 분야: "전투" } })).links, []);
+    assert.deepEqual((await w(h.b, "wiki_read", { ids: [r.uuid] })).parts[0].also[0].map((p: any) => p.label), ["저장", "버그"]);
+    // 원래 요소를 바로가기가 있던 칸으로 옮기면 자기 자신을 가리키는 바로가기는 안 보인다
+    const ui = (await w(h.a, "wiki_explore", { uuid: h.space, where: { 분야: "UI" } })).items[0];
+    const cur = await w(h.a, "wiki_explore", { uuid: ui.uuid });
+    await w(h.a, "wiki_edit", { uuid: ui.uuid, rev: cur.rev, at: ["저장", "버그"] });
+    assert.deepEqual((await w(h.a, "wiki_explore", { uuid: ui.uuid })).links, []);
+    // 지우면 바로가기도 사라지고, 되살리면 같이 돌아온다
+    e = await w(h.a, "wiki_edit", { uuid: r.uuid, rev: e.rev, also: [["전투", "버그"]] });
+    await w(h.a, "wiki_delete", { uuid: r.uuid });
+    assert.deepEqual((await w(h.b, "wiki_explore", { uuid: only.items[0].uuid })).links, []);
+    await h.adm("admin_restore_trash", { trashId: (await h.adm("admin_snapshot")).trash[0].id });
+    assert.equal((await w(h.b, "wiki_explore", { uuid: only.items[0].uuid })).links.length, 1);
+    for (const also of ["x", [["배틀"]], [[0, 0, 0]], Array(11).fill(["전투"]), [5]]) { const q = await h.a.req("wiki_edit", { uuid: r.uuid, rev: e.rev, also }) as any; assert.equal(q.ok, false, JSON.stringify(also)); }
+    await fails(h.a, "wiki_edit_mismatch", "wiki_add", { space: h.space, title: "약속", body: "x", also: [["UI"]] });
+    assert.deepEqual((await w(h.a, "wiki_edit", { uuid: r.uuid, rev: e.rev, also: [["저장", "버그"], ["전투"], ["전투", "버그"]] })).also.length, 1, "자기 칸과 겹치는 것은 뺀다");
+  } finally { h.stop(); }
+});
+
+test("기본 보기: 아공간마다 처음 보여 줄 세로축과 가로축을 정해 둔다", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const r = await w(a, "wiki_space", { ...SPACE, view: ["종류", "분야"] });
+    assert.deepEqual((await w(a, "wiki_explore", { uuid: r.uuid })).view, [1, 0]);
+    await w(a, "wiki_edit", { uuid: r.uuid, rev: r.rev, view: ["분야"] });
+    assert.deepEqual((await w(a, "wiki_explore", { uuid: r.uuid })).view, [0]);
+    await fails(a, "wiki_unknown_axis", "wiki_edit", { uuid: r.uuid, rev: 2, view: ["시간"] });
+    for (const view of ["x", [], ["분야", "분야"], ["분야", "종류", "분야"]]) await fails(a, "wiki_where_invalid", "wiki_edit", { uuid: r.uuid, rev: 2, view });
+  } finally { h.stop(); }
+});
+
 test("축 늘리기 명령: 있던 요소가 그대로 나오고 새 방향이 생긴다", async () => {
   const h = await filled();
   try {

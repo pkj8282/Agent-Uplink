@@ -70,20 +70,28 @@ export function checkNode(x: unknown): WikiNode | null {
   if (x.kind === "space") {
     if (!Array.isArray(x.axes)) return null;
     const axes = x.axes.map(checkAxis);
-    return axes.every((a): a is WikiAxis => a !== null) ? { kind: "space", ...base, axes, contents } : null;
+    const view = Array.isArray(x.view) && x.view.every((v) => isCount(v) && v < axes.length) ? { view: x.view as number[] } : {}; // 이상하면 버려도 잃는 글이 없다
+    return axes.every((a): a is WikiAxis => a !== null) ? { kind: "space", ...base, axes, ...view, contents } : null;
   }
   return null;
 }
 
 function checkContent(x: unknown): WikiContent | null {
   if (!isObj(x) || !isUuid(x.uuid) || !isCount(x.rev) || x.rev < 1 || !isStr(x.title) || !isStr(x.body) || !isStr(x.by) || !isStr(x.byName) || !isCount(x.at)) return null;
+  let also: number[][] | undefined;
+  if (x.also !== undefined) {
+    if (!Array.isArray(x.also)) return null;
+    const list = x.also.map((a) => parseCoord(a, Number.MAX_SAFE_INTEGER));
+    if (!list.every((a) => a !== null)) return null;
+    also = list.map((a) => [...a]);
+  }
   const k = x.confirmed;
   let confirmed: WikiConfirmed | undefined;
   if (k !== undefined) {
     if (!isObj(k) || !isStr(k.how) || !isStr(k.by) || !isStr(k.byName) || !isCount(k.at)) return null;
     confirmed = { how: k.how, by: k.by, byName: k.byName, at: k.at };
   }
-  return { uuid: x.uuid, rev: x.rev, title: x.title, body: x.body, by: x.by, byName: x.byName, at: x.at, ...(confirmed ? { confirmed } : {}) };
+  return { uuid: x.uuid, rev: x.rev, title: x.title, body: x.body, by: x.by, byName: x.byName, at: x.at, ...(confirmed ? { confirmed } : {}), ...(also?.length ? { also } : {}) };
 }
 
 const optional = (o: Record<string, unknown>): { name?: string; note?: string } | null => {

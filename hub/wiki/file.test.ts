@@ -14,6 +14,14 @@ test("왕복: 쓴 그대로 다시 읽힌다(빈 본문·여러 줄·표시 줄 
   assert.deepEqual(r, node);
 });
 
+test("바로가기: 좌표 목록이 왕복하고, 이상한 좌표면 손상으로 본다", () => {
+  const n = item([c(1, "x", { also: [[0, 1], [2]] })]);
+  assert.deepEqual(parseNode(serializeNode(n)), n);
+  const t = serializeNode(n);
+  assert.deepEqual((parseNode(t.replace("[[0,1],[2]]", "[[0,1,0],[2]]")) as WikiItem).contents[0].also, [[0, 1], [2]]);
+  for (const bad of ["5", "[5]", "[[-1]]", '[["a"]]']) assert.equal(parseNode(t.replace("[[0,1],[2]]", bad)), null, bad);
+});
+
 test("아공간: 축·값·뜻까지 왕복", () => {
   const s: WikiSpace = { kind: "space", uuid: U(1), rev: 1, title: "지식집", summary: "", axes: [{ id: U(2), name: "분야", note: "어디", values: [{ name: "UI" }, { name: "전투", note: "싸움" }, {}] }, { id: U(3), values: [] }], contents: [c(4, "약속")] };
   assert.deepEqual(parseNode(serializeNode(s)), s);

@@ -5,7 +5,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { localeOf, type Lang } from "../shared/i18n.js";
 import { MAX_TEXT_LENGTH, type Response } from "../shared/protocol.js";
-import { WIKI_NOTE_MAX, WIKI_READ_IDS_MAX, WIKI_SUMMARY_MAX, WIKI_TITLE_MAX, type WikiAxis, type WikiPlace, type WikiReply } from "../shared/wiki.js";
+import { WIKI_ALSO_MAX, WIKI_NOTE_MAX, WIKI_READ_IDS_MAX, WIKI_SUMMARY_MAX, WIKI_TITLE_MAX, type WikiAxis, type WikiLink, type WikiPlace, type WikiReply } from "../shared/wiki.js";
 import { oneLine } from "./text.js";
 import { WIKI_MCP } from "./wikiMessages.js";
 
@@ -34,6 +34,12 @@ const axisLong = (a: WikiAxis, i: number, lang: Lang) =>
 export function fmtWiki(r: WikiReply, lang: Lang): string {
   const m = (k: Key, p?: object) => tr(lang, k, p);
   const out: string[] = [];
+  const links = (list: readonly WikiLink[], more: number, at: boolean) => {
+    if (!list.length) return;
+    out.push("", `== ${m("links_head")} ==`);
+    for (const l of list) out.push(`→ ${T(l.title)}, ${l.uuid} (${m(l.confirmed ? "ok" : "not_ok")})${at ? ` ${place(l.place, lang)}` : ""} · ${m("link_home", { title: T(l.in.title), place: place(l.in.place, lang) })}`);
+    if (more) out.push(m("near_more", { n: more }));
+  };
   const tail = (n: number) => { if (n) out.push("", m("broken", { n })); };
   if (r.type !== "done") out.push(m("notice"));
   switch (r.type) {
@@ -47,19 +53,21 @@ export function fmtWiki(r: WikiReply, lang: Lang): string {
       for (const c of r.promise) out.push(`${T(c.title)}, ${c.uuid} (rev ${c.rev})`, ...(c.body !== undefined ? [c.body] : []));
       out.push("", `== ${m("axes_head")} ==`, ...r.axes.map((a, i) => axisLong(a, i, lang)), "");
       const shown = r.groups?.length ?? r.items.length;
-      if (r.groups) out.push(`== ${m("groups_head", { total: r.total })} ==`, ...r.groups.map((g) => `${place(g.place, lang)} ${m("count", g)}`));
+      if (r.groups) out.push(`== ${m("groups_head", { total: r.total })} ==`, ...r.groups.map((g) => `${place(g.place, lang)} ${m("count", g)}${g.links ? ` · ${m("link_count", { n: g.links })}` : ""}`));
       else if (!r.items.length) out.push(m("no_items"));
       else {
         out.push(`== ${m("items_head", { from: r.offset + 1, to: r.offset + shown, total: r.total })} ==`);
-        r.items.forEach((x, i) => out.push(`${r.offset + i + 1}: ${T(x.title)}, ${T(x.summary)}, ${x.uuid} ${place(x.place, lang)} ${m("count_in", x)}`));
+        r.items.forEach((x, i) => out.push(`${r.offset + i + 1}: ${T(x.title)}, ${T(x.summary)}, ${x.uuid} ${place(x.place, lang)} ${m("count_in", x)}${x.links ? ` · ${m("link_count", { n: x.links })}` : ""}`));
       }
       if (r.offset + shown < r.total) out.push(m("more_offset", { offset: r.offset + shown }));
+      if (!r.groups) links(r.links, r.linksMore, true);
       tail(r.problems);
       break;
     }
     case "item": {
       out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} ${place(r.place, lang)} (rev ${r.rev})`, m("in_space", { title: T(r.space.title), uuid: r.space.uuid }), "", `== ${m("contents_head")} ==`);
       r.contents.forEach((c, i) => out.push(`${i + 1}: ${T(c.title)}, ${c.uuid} (${m(c.confirmed ? "ok" : "not_ok")})`));
+      links(r.links, 0, false);
       const near = r.near.filter((n) => n.items.length || n.empty.length);
       if (near.length) out.push("", `== ${m("near_head")} ==`);
       for (const n of near) {
@@ -79,14 +87,14 @@ export function fmtWiki(r: WikiReply, lang: Lang): string {
       break;
     case "read":
       for (const p of r.parts) {
-        out.push("", `── ${T(p.title)}, ${p.uuid} (rev ${p.rev}) · ${T(p.in.title)} ${place(p.in.place, lang)} · ${m("by", { name: T(p.byName), when: new Date(p.at).toLocaleString(localeOf(lang)) })}`);
+        out.push("", `── ${T(p.title)}, ${p.uuid} (rev ${p.rev}) · ${T(p.in.title)} ${place(p.in.place, lang)} · ${m("by", { name: T(p.byName), when: new Date(p.at).toLocaleString(localeOf(lang)) })}${p.also?.length ? ` · ${m("also_at", { places: p.also.map((x) => place(x, lang)).join(" ") })}` : ""}`);
         out.push(p.confirmed ? m("confirmed_by", { how: T(p.confirmed.how), name: T(p.confirmed.byName) }) : m("not_ok"), p.body);
       }
       if (r.missing.length) out.push("", m("missing", { ids: r.missing.map(T).join(", ") }));
       if (r.rest.length) out.push("", m("rest", { ids: r.rest.join(", ") }));
       break;
     case "done":
-      out.push(`${m(`done_${r.what}` as Key)}: ${T(r.title)}, ${r.uuid}${r.rev !== undefined ? ` (rev ${r.rev})` : ""}${r.item ? ` · ${T(r.item.title)}, ${r.item.uuid}` : ""}${r.place?.length ? ` ${place(r.place, lang)}` : ""}${r.confirmed === undefined ? "" : ` · ${m(r.confirmed ? "ok" : "not_ok")}`}`);
+      out.push(`${m(`done_${r.what}` as Key)}: ${T(r.title)}, ${r.uuid}${r.rev !== undefined ? ` (rev ${r.rev})` : ""}${r.item ? ` · ${T(r.item.title)}, ${r.item.uuid}` : ""}${r.place?.length ? ` ${place(r.place, lang)}` : ""}${r.confirmed === undefined ? "" : ` · ${m(r.confirmed ? "ok" : "not_ok")}`}${r.also?.length ? ` · ${m("also_at", { places: r.also.map((x) => place(x, lang)).join(" ") })}` : ""}`);
   }
   return out.join("\n");
 }
@@ -143,6 +151,7 @@ export function registerWiki(server: McpServer, d: WikiToolDeps): void {
       space: uuid("p_space"), at: z.array(value).optional().describe(t("p_at")), title: title("p_title"), body: z.string().max(MAX_TEXT_LENGTH).describe(t("p_body")),
       confirmed: z.string().max(WIKI_NOTE_MAX).optional().describe(t("p_confirmed")),
       itemTitle: title("p_item_title").optional(), itemSummary: z.string().max(WIKI_SUMMARY_MAX).optional().describe(t("p_item_summary")),
+      also: z.array(z.array(value)).max(WIKI_ALSO_MAX).optional().describe(t("p_also")),
       newValues: z.array(z.object({ axis: value, name: z.string().max(WIKI_TITLE_MAX), note: z.string().max(WIKI_NOTE_MAX) })).max(20).optional().describe(t("p_new_values")),
     },
   }, run("wiki_add"));
@@ -153,6 +162,7 @@ export function registerWiki(server: McpServer, d: WikiToolDeps): void {
       uuid: uuid("p_edit_uuid"), rev: z.number().int().positive().describe(t("p_rev")), title: title("p_title").optional(), body: z.string().max(MAX_TEXT_LENGTH).optional().describe(t("p_body")),
       confirmed: z.string().max(WIKI_NOTE_MAX).nullable().optional().describe(t("p_unconfirm")),
       summary: z.string().max(WIKI_SUMMARY_MAX).optional().describe(t("p_summary")), at: z.array(value).optional().describe(t("p_at")),
+      also: z.array(z.array(value)).max(WIKI_ALSO_MAX).optional().describe(t("p_also_edit")), view: z.array(value).max(2).optional().describe(t("p_view")),
     },
   }, run("wiki_edit"));
 
@@ -161,7 +171,7 @@ export function registerWiki(server: McpServer, d: WikiToolDeps): void {
     inputSchema: {
       title: title("p_title").optional(), summary: z.string().max(WIKI_SUMMARY_MAX).optional().describe(t("p_summary")), axes: z.array(axis).optional().describe(t("p_axes")),
       promiseTitle: title("p_promise_title").optional(), promiseBody: z.string().max(MAX_TEXT_LENGTH).optional().describe(t("p_promise_body")),
-      space: uuid("p_space").optional(), addAxes: z.array(axis).optional().describe(t("p_add_axes")),
+      view: z.array(value).max(2).optional().describe(t("p_view")), space: uuid("p_space").optional(), addAxes: z.array(axis).optional().describe(t("p_add_axes")),
     },
   }, run("wiki_space"));
 
