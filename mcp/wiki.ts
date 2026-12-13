@@ -39,6 +39,7 @@ const axisLong = (a: WikiAxis, i: number, lang: Lang) =>
 export function fmtWiki(r: WikiReply, lang: Lang, tag = randomBytes(3).toString("hex")): string {
   const m = (k: Key, p?: object) => tr(lang, k, p);
   const out: string[] = [];
+  const S = (x: string) => T(x) || m("no_summary"); // 양식(제목, 간략 설명, UUID)의 자리를 비우지 않는다
   const links = (list: readonly WikiLink[], more: number, at: boolean) => {
     if (!list.length) return;
     out.push("", head(m("links_head")));
@@ -52,11 +53,11 @@ export function fmtWiki(r: WikiReply, lang: Lang, tag = randomBytes(3).toString(
   switch (r.type) {
     case "spaces":
       if (!r.spaces.length) out.push(m("no_spaces"));
-      r.spaces.forEach((s, i) => out.push(`${i + 1}: ${T(s.title)}, ${T(s.summary)}, ${s.uuid}`, `   ${m("axes")}: ${s.axes.map((a, n) => axisShort(a, n, lang)).join(" × ")} · ${m("count", s)}`));
+      r.spaces.forEach((s, i) => out.push(`${i + 1}: ${T(s.title)}, ${S(s.summary)}, ${s.uuid}`, `   ${m("axes")}: ${s.axes.map((a, n) => axisShort(a, n, lang)).join(" × ")} · ${m("count", s)}`));
       tail(r.problems);
       break;
     case "space": {
-      out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} (rev ${r.rev})`, "", head(m("promise_head")));
+      out.push(`${T(r.title)}, ${S(r.summary)}, ${r.uuid} (rev ${r.rev})`, "", head(m("promise_head")));
       for (const c of r.promise) out.push(`── ${tag} ${T(c.title)}, ${c.uuid} (rev ${c.rev})`, ...(c.body !== undefined ? [c.body] : []));
       if (r.promise.some((c) => c.body === undefined)) out.push(`${tag} ${m("promise_long")}`);
       out.push("", head(m("axes_head")), ...r.axes.slice(0, AXES_MAX).map((a, i) => axisLong(a, i, lang)), ...(r.axes.length > AXES_MAX ? [m("near_more", { n: r.axes.length - AXES_MAX })] : []), "");
@@ -65,7 +66,7 @@ export function fmtWiki(r: WikiReply, lang: Lang, tag = randomBytes(3).toString(
       else if (!r.items.length) out.push(m("no_items"));
       else {
         out.push(head(m("items_head", { from: r.offset + 1, to: r.offset + shown, total: r.total })));
-        r.items.forEach((x, i) => out.push(`${r.offset + i + 1}: ${T(x.title)}, ${T(x.summary)}, ${x.uuid} ${place(x.place, lang)} ${m("count_in", x)}${x.links ? ` · ${m("link_count", { n: x.links })}` : ""}`));
+        r.items.forEach((x, i) => out.push(`${r.offset + i + 1}: ${T(x.title)}, ${S(x.summary)}, ${x.uuid} ${place(x.place, lang)} ${m("count_in", x)}${x.links ? ` · ${m("link_count", { n: x.links })}` : ""}`));
       }
       if (r.offset + shown < r.total) out.push(m("more_offset", { offset: r.offset + shown }));
       if (!r.groups) links(r.links, r.linksMore, true);
@@ -73,7 +74,7 @@ export function fmtWiki(r: WikiReply, lang: Lang, tag = randomBytes(3).toString(
       break;
     }
     case "item": {
-      out.push(`${T(r.title)}, ${T(r.summary)}, ${r.uuid} ${place(r.place, lang)} (rev ${r.rev})`, m("in_space", { title: T(r.space.title), uuid: r.space.uuid }), "", head(m("contents_head")));
+      out.push(`${T(r.title)}, ${S(r.summary)}, ${r.uuid} ${place(r.place, lang)} (rev ${r.rev})`, m("in_space", { title: T(r.space.title), uuid: r.space.uuid }), "", head(m("contents_head")));
       r.contents.forEach((c, i) => out.push(`${i + 1}: ${T(c.title)}, ${c.uuid} (${m(c.confirmed ? "ok" : "not_ok")})`));
       links(r.links, 0, false);
       const near = r.near.filter((n) => n.items.length || n.empty.length);
