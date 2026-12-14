@@ -405,6 +405,29 @@ test("I9 번호만 쓰던 축에 이름을 붙여도 있던 번호의 뜻이 바
   } finally { h.stop(); }
 });
 
+test("이름 있는 번호 축은 값이 0이어도 위치에 보인다", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const space = (await w(a, "wiki_space", { ...SPACE, axes: [{ name: "분야", values: ["보안"] }, { name: "줄" }, { name: "자세함", values: ["간략하게"] }] })).uuid;
+    const done = await w(a, "wiki_add", add(space, ["보안", 0, "간략하게"], "암호화"));
+    const seen = (p: any[]) => p.map((x) => x.label ?? `${x.name}=${x.value}`);
+    const want = ["보안", "줄=0", "간략하게"];
+    assert.deepEqual(seen(done.place), want);
+    assert.deepEqual(seen((await w(a, "wiki_explore", { uuid: space })).items[0].place), want);
+    assert.deepEqual(seen((await w(a, "wiki_search", { query: "암호화" })).hits[0].in.place), want);
+  } finally { h.stop(); }
+});
+
+test("이름 없는 번호 축은 값이 0이면 위치에서 생략한다", async () => {
+  const h = await hub();
+  try {
+    const a = await login(h.t.port, "a");
+    const space = (await w(a, "wiki_space", { ...SPACE, axes: [{ name: "분야", values: ["보안"] }, {}, {}] })).uuid;
+    assert.deepEqual((await w(a, "wiki_add", add(space, ["보안", 0, 3], "글"))).place.map((x: any) => x.axis), [0, 2]);
+  } finally { h.stop(); }
+});
+
 test("I10 값 이름이 숫자면 번호가 아니라 이름으로 본다", async () => {
   const h = await hub();
   try {

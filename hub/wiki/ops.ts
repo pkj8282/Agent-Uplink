@@ -130,8 +130,8 @@ export class WikiOps {
     const out: WikiPlace[] = [];
     for (const axis of only ?? axes.keys()) {
       const value = at[axis] ?? 0, a = axes[axis], label = a.values[value]?.name;
-      // 축이 아주 많을 때 답이 길어지지 않게, 이름도 없고 0인 자리는 생략한다(0 = 안 적은 것)
-      if (!only && value === 0 && label === undefined) continue;
+      // 축이 아주 많을 때 답이 길어지지 않게, 축에도 값에도 이름이 없고 0인 자리는 생략한다(0 = 안 적은 것)
+      if (!only && value === 0 && label === undefined && a.name === undefined) continue;
       out.push({ axis, ...(a.name !== undefined ? { name: a.name } : {}), value, ...(label !== undefined ? { label } : {}) });
     }
     return out;
