@@ -1,7 +1,7 @@
 import type { AdminApi, AdminConfig, BackupCandidate, ConnStatus, IpcResult, MeshCommand, MeshStatus, RestoreInput, RestoreResult, SecurityFinding, Snapshot, SnapshotAccount, SnapshotDm, SnapshotServer, TrashItem } from "../types.js";
 import {
   ConfigFormState, LatestOnly, accountMeta, conflictConfirmMessage, deleteConfirmMessage, displayName, dmCountOf,
-  emptyTrashConfirmMessage, emptyTrashTargets, findingCounts, findingSource, formatBytes, memberNames, opErrorMessage, parseConfigForm, restoreConfirmMessage,
+  emptyTrashConfirmMessage, emptyTrashTargets, findingCounts, findingSource, formatBytes, memberNames, opErrorMessage, parseConfigForm, wikiButton, restoreConfirmMessage,
   restoreResultMessage, trashFlags, trashKindLabel, trashSummary, trashTitle, unseenCount,
   parseServerForm, parseInviteForm, parseJoinCode, serverEnableConfirmMessage, inviteConfirmMessage, revokeConfirmMessage,
   connEventLine, connErrorMessage, connUnsupportedMessage, saveBlockedMessage, ChangeGate, parseStorageForm, parseSupabaseForm, parseS1CreateForm, parseS1JoinForm, space1StateLabel, space1RevokeConfirm, space1LeaveConfirm, storageStatusLine, verifyResultMessage, parsePruneForm,
@@ -94,6 +94,7 @@ async function refresh(): Promise<void> {
   showBanner("");
   if (formState.acceptsRefresh()) renderConfig(r.data.config); // 저장 안 된 수정은 덮어쓰지 않는다
   lastSnapshot = r.data;
+  byId("open-wiki").hidden = wikiButton(r.data.config.wiki) === "hidden";
   spaceNames = Object.fromEntries((c.ok ? c.data.spaces1 : []).map((sp) => [`s1:${sp.spaceId}`, sp.spaceName]));
   renderServers(r.data, sharedServerIds(c.ok ? c.data : null));
   renderAccounts(r.data);
@@ -985,10 +986,17 @@ byId("hub-start").addEventListener("click", async () => {
 
 byId("refresh").addEventListener("click", () => void refresh());
 
-byId("open-viewer").addEventListener("click", async () => {
+async function openViewer(page?: "wiki"): Promise<void> {
   showOpMsg(null);
-  const r = await window.admin.openViewer();
+  const r = await window.admin.openViewer(page);
   if (!r.ok) showOpMsg({ text: tr("viewer_open_failed", { detail: r.error }), kind: "err" });
+}
+byId("open-viewer").addEventListener("click", () => void openViewer());
+byId("open-wiki").addEventListener("click", () => {
+  if (wikiButton(lastSnapshot?.config.wiki) === "open") { void openViewer("wiki"); return; }
+  selectSection("limits");
+  byId("cfg-wiki").focus();
+  showOpMsg({ text: tr("wiki_is_off"), kind: "ok" });
 });
 
 function showFormMessage(m: FormMessage): void {
@@ -1012,6 +1020,7 @@ byId<HTMLFormElement>("config-form").addEventListener("submit", async (e) => {
   const r = await window.admin.setConfig(parsed.patch);
   if (!r.ok) { showFormMessage(formState.failed(tr("save_failed", { detail: r.error }))); return; }
   showFormMessage(formState.saved());
+  showOpMsg(null); // "Wiki가 꺼져 있습니다" 안내가 켠 뒤에도 남지 않게
   await refresh();
 });
 

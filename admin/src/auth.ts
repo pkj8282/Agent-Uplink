@@ -38,7 +38,7 @@ export function proofEquals(expected: string, got: unknown): boolean {
   return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(got, "hex"));
 }
 
-/** 뷰어 티켓 URL 검사: Hub가 주는 형식(http://127.0.0.1:<포트>/#t=<64 hex>)만 브라우저로 연다. */
+/** 뷰어 티켓 URL 검사: Hub가 주는 형식(http://127.0.0.1:<포트>/#t=<64 hex>, Wiki 화면이면 뒤에 /w)만 브라우저로 연다. */
 export function isViewerUrl(u: unknown): u is string {
   if (typeof u !== "string" || !u.startsWith("http://127.0.0.1:")) return false;
   let url: URL;
@@ -55,7 +55,7 @@ export function isViewerUrl(u: unknown): u is string {
     url.password === "" &&
     url.pathname === "/" &&
     url.search === "" &&
-    /^#t=[0-9a-f]{64}$/.test(url.hash)
+    /^#t=[0-9a-f]{64}(\/w)?$/.test(url.hash)
   );
 }
 

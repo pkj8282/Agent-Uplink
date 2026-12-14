@@ -232,9 +232,9 @@ export class AdminClient {
   async connDeleteServer(serverId: string): Promise<void> { await this.call("admin_conn_delete_server", { serverId }); }
   async connDeleteChannel(channelId: string): Promise<void> { await this.call("admin_conn_delete_channel", { channelId }); }
 
-  /** 뷰어를 열 1회용 티켓 URL. */
-  async viewerTicket(): Promise<string> {
-    return (await this.call("viewer_ticket", {})).url;
+  /** 뷰어를 열 1회용 티켓 URL. "wiki" = Wiki 화면에서 시작(Wiki가 꺼졌거나 구버전 Hub면 로그 화면). */
+  async viewerTicket(page?: "wiki"): Promise<string> {
+    return (await this.call("viewer_ticket", page ? { page } : {})).url;
   }
 
   /**

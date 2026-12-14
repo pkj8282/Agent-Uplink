@@ -15,6 +15,11 @@ export interface ConfigFormInput {
 
 export type ParseResult = { ok: true; patch: Required<Omit<ConfigPatch, "language" | "wiki">> & Pick<ConfigPatch, "wiki"> } | { ok: false; error: string };
 
+/** "Wiki 열기" 버튼이 할 일: 켜짐 = 뷰어의 Wiki 열기, 꺼짐 = 켜는 곳 보여 주기, 구버전 Hub(undefined) = 숨김. */
+export function wikiButton(wiki: boolean | undefined): "open" | "turn_on" | "hidden" {
+  return wiki === undefined ? "hidden" : wiki ? "open" : "turn_on";
+}
+
 /** "1 이상 안전 정수" 문자열만 숫자로. 아니면 null. */
 function posInt(raw: string): number | null {
   const s = raw.trim();

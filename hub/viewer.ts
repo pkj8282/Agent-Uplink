@@ -134,9 +134,9 @@ ${wiki ? `<div id="wiki" hidden></div>` : ""}
 
   // The ticket (#t=) is single-use: exchange it for a session and remove it from the address. The session lives only in this tab's sessionStorage (per origin, including the port).
   async function start() {
-    const m = /^#t=([0-9a-f]{64})$/.exec(location.hash);
+    const m = /^#t=([0-9a-f]{64})(\\/w)?$/.exec(location.hash); // /w = start on the Wiki tab
     if (m) {
-      history.replaceState(null, "", "/");
+      history.replaceState(null, "", m[2] ? "/#w" : "/");
       try {
         const res = await fetch("/session?t=" + m[1]);
         if (res.status === 200) store(false, (await res.json()).session);

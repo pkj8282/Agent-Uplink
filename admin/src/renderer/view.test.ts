@@ -876,3 +876,8 @@ test("wiki_switch: 켜기 값을 그대로 보내고, 구버전 Hub에는 보내
   }
   setLang("ko");
 });
+
+import { wikiButton } from "./view.js";
+test("Wiki 열기 버튼: 켜짐 = 열기, 꺼짐 = 켜는 곳으로, 구버전 Hub = 숨김", () => {
+  assert.deepEqual([true, false, undefined].map(wikiButton), ["open", "turn_on", "hidden"]);
+});

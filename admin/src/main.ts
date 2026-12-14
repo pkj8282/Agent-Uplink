@@ -71,8 +71,8 @@ handle("admin:restoreTrash", (arg) => {
 });
 handle("admin:emptyTrash", () => toResult(() => client.emptyTrash()));
 // 뷰어는 같은 Windows 사용자만 열 수 있다: 인증된 Hub에서 1회용 티켓을 받아 기본 브라우저로 연다(형식 검사 후).
-handle("admin:openViewer", () => toResult(async () => {
-  const url = await client.viewerTicket();
+handle("admin:openViewer", (page) => toResult(async () => {
+  const url = await client.viewerTicket(page === "wiki" ? "wiki" : undefined);
   if (!isViewerUrl(url)) throw new Error(msg("bad_viewer_url"));
   await shell.openExternal(url);
 }));

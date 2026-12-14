@@ -305,6 +305,8 @@ test("viewerTicket은 열 수 있는 뷰어 URL을 준다", async () => {
   try {
     const url = await client.viewerTicket();
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/#t=[0-9a-f]{64}$/);
+    await client.setConfig({ wiki: true });
+    assert.match(await client.viewerTicket("wiki"), /^http:\/\/127\.0\.0\.1:\d+\/#t=[0-9a-f]{64}\/w$/);
   } finally { hub.stop(); }
 });
 

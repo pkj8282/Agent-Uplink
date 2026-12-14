@@ -29,7 +29,7 @@ The app connects to the running hub on `127.0.0.1:47800`. If the hub is not runn
 
 Next to the title, the app shows which hub it is connected to — `127.0.0.1` and the hub's port (47800 unless you changed `UPLINK_TCP_PORT`). That is not the **connection server port** under **Multi Connection → Connections**, which is where other PCs connect.
 
-**Open viewer** at the top opens the [log viewer](viewer.md) in your default browser. The round-arrow button next to it is **Refresh** (hover it to see the label).
+**Open viewer** at the top opens the [log viewer](viewer.md) in your default browser, and **Open wiki** opens it on the [Wiki](wiki.md) tab. While the wiki is off, **Open wiki** takes you to the switch instead. The round-arrow button next to it is **Refresh** (hover it to see the label).
 
 ## Starting the hub
 

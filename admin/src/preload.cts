@@ -10,7 +10,7 @@ contextBridge.exposeInMainWorld("admin", {
   deleteDm: (channelId: string) => ipcRenderer.invoke("admin:deleteDm", channelId),
   restoreTrash: (id: string, confirmRename: boolean) => ipcRenderer.invoke("admin:restoreTrash", { id, confirmRename }),
   emptyTrash: () => ipcRenderer.invoke("admin:emptyTrash"),
-  openViewer: () => ipcRenderer.invoke("admin:openViewer"),
+  openViewer: (page?: string) => ipcRenderer.invoke("admin:openViewer", page),
   startHub: () => ipcRenderer.invoke("admin:startHub"),
   syncMemberships: () => ipcRenderer.invoke("admin:syncMemberships"),
   launchAvailable: () => ipcRenderer.invoke("admin:launchAvailable"),

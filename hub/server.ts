@@ -834,7 +834,7 @@ export class Hub {
           return;
         }
         // 티켓은 URL 조각(#)에 둔다 — 서버 요청줄·Referer에 실리지 않는다.
-        reply({ ok: true, url: `http://127.0.0.1:${this.httpAddress.port}/#t=${this.viewerAuth.issueTicket()}` });
+        reply({ ok: true, url: `http://127.0.0.1:${this.httpAddress.port}/#t=${this.viewerAuth.issueTicket()}${req.page === "wiki" && this.config.wiki ? "/w" : ""}` });
         return;
       }
 

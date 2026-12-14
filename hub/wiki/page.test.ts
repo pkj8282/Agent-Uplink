@@ -54,3 +54,32 @@ test("페이지: 스크립트 문법이 맞고, 글을 HTML로 넣는 길이 없
   }
   assert.equal(hasHangul(renderViewerHtml("en", true).replace(/^\s*\/\/.*$|\/\/ .*$/gm, "")), false);
 });
+
+test("Wiki로 바로 여는 티켓: 켜져 있을 때만 주소 끝에 /w", async () => {
+  for (const on of [true, false]) {
+    const h = await hub(on);
+    try {
+      const url = async (p: object) => ((await h.c.req("viewer_ticket", p)) as any).url as string;
+      assert.match(await url({ page: "wiki" }), on ? /\/#t=[0-9a-f]{64}\/w$/ : /\/#t=[0-9a-f]{64}$/);
+      for (const page of [undefined, "log", "w/i/1", 5]) assert.match(await url({ page }), /\/#t=[0-9a-f]{64}$/, String(page));
+    } finally { h.stop(); }
+  }
+});
+
+test("페이지는 /w가 붙은 티켓으로 열리면 Wiki 화면에서 시작한다", async () => {
+  const script = /<script>([\s\S]*)<\/script>/.exec(renderViewerHtml("en", true))![1];
+  const T = "a".repeat(64);
+  for (const [tail, start] of [["/w", "/#w"], ["", "/"]]) {
+    const any: any = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => "" : k === Symbol.iterator ? [][Symbol.iterator] : any), apply: () => any, construct: () => any, set: () => true });
+    const opened: string[] = [], asked: string[] = [];
+    const location = { hash: `#t=${T}${tail}` };
+    const context = {
+      document: any, window: any, sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, EventSource: any, setInterval: () => 0, clearInterval: () => {}, location,
+      history: { replaceState: (_s: unknown, _t: string, to: string) => { opened.push(to); location.hash = to.slice(1); } },
+      fetch: async (u: string) => { asked.push(u); return { status: 401, json: async () => ({}) }; },
+    };
+    vm.runInNewContext(script, context);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([opened, asked[0]], [[start], `/session?t=${T}`]);
+  }
+});

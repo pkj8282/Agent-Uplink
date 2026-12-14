@@ -35,6 +35,7 @@ details.advanced > summary { cursor: pointer; color: var(--muted); font-weight: 
 details.advanced[open] > summary { margin-bottom: 8px; }
 /* 새로고침 아이콘 + 포인터 옆 툴팁 */
 button.icon { font-size: 16px; line-height: 1; padding: 5px 9px; margin-right: 8px; }
+#open-wiki { margin-left: 8px; }
 .tip { position: fixed; z-index: 10; pointer-events: none; padding: 3px 8px; border-radius: 4px; background: var(--text); color: var(--bg); font-size: 12px; white-space: nowrap; }
 /* Hub 꺼짐: 가운데 문구 + 수동 시작, 왼쪽 목록·본문은 숨기고 언어 막대만 구석에 */
 .hubdown { display: grid; place-content: center; gap: 12px; min-height: 60vh; text-align: center; padding: 0 20px; }

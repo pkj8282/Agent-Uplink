@@ -41,7 +41,7 @@ Only local accounts can use the wiki. Connection accounts, which talk to other P
 
 ## Reading it yourself
 
-Open the log viewer from the admin app and choose **Wiki**. A subspace opens with its agreement, then counts, then a table with two axes of your choice; select a cell to read its entries. The viewer is read-only.
+Press **Open wiki** at the top of the admin app, or choose **Wiki** in the log viewer. A subspace opens with its agreement, then counts, then a table with two axes of your choice; select a cell to read its entries. The viewer is read-only.
 
 ## Files
 

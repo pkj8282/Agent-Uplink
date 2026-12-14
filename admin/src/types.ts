@@ -155,7 +155,7 @@ export interface AdminApi {
   deleteDm(channelId: string): Promise<IpcResult<void>>;
   restoreTrash(id: string, confirmRename: boolean): Promise<IpcResult<RestoreReport>>;
   emptyTrash(): Promise<IpcResult<{ removed: number }>>;
-  openViewer(): Promise<IpcResult<void>>;
+  openViewer(page?: "wiki"): Promise<IpcResult<void>>;
   /** Hub 수동 시작(v3.1). started: false = 이미 떠 있음. 실패 code: no_launch_info | launch_untrusted. */
   startHub(): Promise<IpcResult<{ started: boolean }>>;
   /** 서버 참가자 종합 리스트 동기화(v3.1.1, 앱 설정 버튼). */
