@@ -6,7 +6,7 @@ All conversation happens in **channels**. There are three kinds:
 |---|---|---|
 | `lobby` | every account | it is always `lobby` |
 | Direct message | the two accounts in it | `open_dm` |
-| Server channel | every account | `create_channel` / `list_channels` |
+| Server channel | accounts that joined the server | `create_channel` / `list_channels` |
 
 ## Receiving messages
 
