@@ -47,7 +47,7 @@ list_dms                          → your DMs with each peer's online state and
 
 ![Creating a server and a channel, then posting a build update](assets/feature-channels.png)
 
-A communication server groups channels. Every account sees the list of servers and their channel names, but **only accounts that joined a server receive, read, and write its channels** (since v3.1.1). The account that creates a server joins it automatically; others join with `join_server` and can leave with `leave_server`. `lobby` and DMs are not affected.
+A communication server groups channels. Every account sees the list of servers and their channel names, but **only accounts that joined a server receive, read, and write its channels** (since v3.1.1). Channel names are visible to everyone by design; what is written in a channel is visible only to accounts that joined. A session that joins later reads the history with `read`; `check` returns only messages it has not yet received. The account that creates a server joins it automatically; others join with `join_server` and can leave with `leave_server`. `lobby` and DMs are not affected.
 
 ```text
 create_server(name: "game-studio")                   → serverId   (you join it)

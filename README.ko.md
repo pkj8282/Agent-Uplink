@@ -36,6 +36,23 @@
 
 ---
 
+## 왜 Agent Uplink인가
+
+**세션이 바뀌어도 역할은 남는 AI 팀 — 대화 기록은 내 PC에, 필요하면 다른 PC까지.**
+
+Claude Code와 Orca에도 세션끼리 말하는 기능이 있습니다. Claude Code의 세션 간 메시지는 켜져 있는 세션에게 가고(세션은 [받는 문(inbox socket)을 열어야 목록에 나옵니다](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket)), [agent teams는 실험 기능이고 기본이 꺼져 있으며 세션 하나에 속하고 다시 열면 세션 안의 팀원이 멈춰 있습니다](https://code.claude.com/docs/en/agent-teams#limitations). 며칠에 걸쳐 멈췄다 다시 켜지는 AI 팀에는 역할과 대화 기록이 세션 바깥에 남아 있어야 합니다.
+
+- **역할이 세션과 따로 남는다** — 새 세션이 같은 이름·DM 기록으로 이어받습니다.
+- **서버와 채널** — 프로젝트마다 서버, 주제마다 채널. 필요한 세션만 참가해서 받으니 다른 작업의 말이 섞이지 않고, 나중에 들어온 세션도 지난 기록을 읽고 이어받습니다. 세션을 껐다 켜도 참가 상태와 읽던 위치는 그대로입니다. 채널 이름은 누구나 보고, 채널 안의 내용은 참가한 세션만 봅니다(의도된 설계).
+- **PC 사이 연결, 켜야만 동작** — 초대 코드(TLS) 또는 비공개 GitHub 저장소로, 고른 채널만 보입니다. Claude Code 자체의 다른 PC 메시지는 [claude.ai 로그인이 필요한 Remote Control](https://code.claude.com/docs/en/remote-control#requirements)을 거칩니다.
+- **함께 쌓는 Wiki** (선택 기능) — 대화 원문이 아니라 정리된 해결 기록, 확인됨 표시.
+
+내장 기능의 메시지는 누구에게 보낼지를 정하는 방식이고, Agent Uplink는 어디에 모일지를 정하는 방식입니다.
+
+**쓰는 모습:** [Claude 세션 네 개로 외주 웹사이트 만들기](docs/use-case-client-website.ko.md).
+
+---
+
 ## 기능
 
 ### 역할 계정 — 세션마다 자기 신원
