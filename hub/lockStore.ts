@@ -46,6 +46,25 @@ export function parseLockQuery(out: string, key: string): LockState {
   return { method: "otp", broken: true, events };
 }
 
+/**
+ * 키가 정말 없는가. reg.exe는 "없음"과 "읽을 수 없음"에 같은 종료 코드 1을 주므로, 부모의 목록에 이름이 없는 것을 봐야 없다고 한다.
+ * 부모도 읽지 못하면 부모가 없는지 같은 방법으로 위로 올라간다. HKLM\SOFTWARE까지 읽지 못하면 던진다(잠긴 것으로 다룬다).
+ */
+export function keyAbsent(key: string, query: (key: string) => string): boolean {
+  const cut = key.lastIndexOf("\\");
+  const parent = key.slice(0, cut);
+  if (cut < 0 || !parent.includes("\\")) throw new Error("lock key unreadable");
+  let out: string;
+  try {
+    out = query(parent);
+  } catch (e) {
+    if ((e as { status?: unknown }).status !== 1) throw e;
+    return keyAbsent(parent, query);
+  }
+  const full = key.replace(/^HKLM\\/, "HKEY_LOCAL_MACHINE\\").toLowerCase();
+  return !out.split(/\r?\n/).some((line) => line.trim().toLowerCase() === full);
+}
+
 const SYS32 = path.join(process.env.SystemRoot ?? "C:/Windows", "System32");
 const REG = path.join(SYS32, "reg.exe");
 const run = (file: string, args: string[]): string =>
@@ -53,11 +72,14 @@ const run = (file: string, args: string[]): string =>
 
 export class RegistryLockStore implements LockStore {
   private key: string | null = null;
+
+  constructor(private readonly exec: (file: string, args: string[]) => string = run) {}
+
   private cache: { at: number; state: LockState } | null = null;
 
   private userKey(): string {
     if (this.key) return this.key;
-    const sid = run(path.join(SYS32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"]).match(/"(S-1-[0-9-]+)"/)?.[1];
+    const sid = this.exec(path.join(SYS32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"]).match(/"(S-1-[0-9-]+)"/)?.[1];
     if (!sid) throw new Error("no user SID");
     return (this.key = `${LOCK_ROOT}\\${sid}`);
   }
@@ -68,10 +90,11 @@ export class RegistryLockStore implements LockStore {
     const key = this.userKey();
     let state: LockState;
     try {
-      state = parseLockQuery(run(REG, ["query", key, "/s", "/reg:64"]), key);
+      state = parseLockQuery(this.exec(REG, ["query", key, "/s", "/reg:64"]), key);
     } catch (e) {
-      // 종료 코드 1 = 키 없음(잠금 꺼짐). 실행 실패·시간 초과는 던진다.
+      // 종료 코드 1은 키 없음이거나 읽기 실패다. 없는 것이 확인될 때만 잠금 꺼짐, 나머지는 던진다(잠긴 것으로 다룬다).
       if ((e as { status?: unknown }).status !== 1) throw e;
+      if (!keyAbsent(key, (k) => this.exec(REG, ["query", k, "/reg:64"]))) throw e;
       state = OFF;
     }
     this.cache = { at: Date.now(), state };
@@ -79,7 +102,7 @@ export class RegistryLockStore implements LockStore {
   }
 
   addEvent(name: string): void {
-    run(REG, ["add", `${this.userKey()}\\events\\${name}`, "/f", "/reg:64"]);
+    this.exec(REG, ["add", `${this.userKey()}\\events\\${name}`, "/f", "/reg:64"]);
     this.cache = null;
   }
 }

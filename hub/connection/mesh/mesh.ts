@@ -9,6 +9,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { writeFileAtomic } from "../../fsutil.js";
 import { validateName } from "../../names.js";
+import { OwnHumanPosts } from "../ownHuman.js";
 import type { ChannelStore } from "../../channels.js";
 import { HUMAN_WIRE_ID, MAX_STORED_TEXT_LENGTH, MAX_TEXT_LENGTH, type Channel, type Message, type MessageOrigin } from "../../../shared/protocol.js";
 import type { SigningKeys } from "../../../shared/connCrypto.js";
@@ -238,6 +239,7 @@ export class Mesh {
   private pendingVerify = new Map<string, { origin: string; expires: number }>();
   private readonly verify: VerifyStore;
   private readonly verifyTimer: NodeJS.Timeout;
+  private ownHuman = new OwnHumanPosts();
   private pendingRelay = new Map<string, (r: { ok: true; seq: number } | { ok: false; code: string }) => void>();
 
   constructor(private readonly deps: MeshDeps) {
@@ -1085,14 +1087,16 @@ export class Mesh {
     const ch = this.deps.channels.getChannel(this.mirrorId(b.origin, b.ch));
     if (!cat || !ch) return;
     const g = this.deps.guard;
+    const text = g(b.text, "text", true);
     const msg = this.deps.channels.appendExternal(ch.id, {
       seq: b.n,
       ts: b.ts,
       from: g(`${b.origin}/${b.from}`, "from"),
       fromName: g(b.fromName, "fromName"),
-      text: g(b.text, "text", true),
-      // 이 PC의 사람이 중계 쓰기로 보낸 글이 돌아온 것(<출처>/<나>/_user)이면 출처 없이(내 사람 글), 아니면 늘 원격 출처와 함께
-      ...(b.human === true && b.from === `${this.deps.self().spaceId}/${HUMAN_WIRE_ID}` ? {} : { origin: { scope: "remote" as const, spaceName: cat.body.spaceName, hubUser: g(b.hubUser, "hubUser") } }),
+      text,
+      // 이 PC의 사람이 방금 중계 쓰기로 보낸 글이 돌아온 것으로 확인될 때만 출처 없이(내 사람 글), 아니면 늘 원격 출처와 함께
+      // — 보낸이 칸(<출처>/<나>/_user)은 대상 서버가 적는 값이라 그것만으로 믿지 않는다
+      ...(b.human === true && b.from === `${this.deps.self().spaceId}/${HUMAN_WIRE_ID}` && this.ownHuman.take(ch.id, text) ? {} : { origin: { scope: "remote" as const, spaceName: cat.body.spaceName, hubUser: g(b.hubUser, "hubUser") } }),
       ...(b.human === true ? { human: true as const } : {}),
     });
     if (msg) this.deps.deliver(ch, msg);
@@ -1140,10 +1144,11 @@ export class Mesh {
     const body: RelayBody = { reqId: randomUUID(), entry: self.spaceId, entryName: self.spaceName, target: p.origin, ch: p.ch, from: o.from, fromName: o.fromName, hubUser: o.hubUser, text: o.text, ts: this.now, ...(o.human ? { human: true as const } : {}) };
     const q = signMesh<RelayBody>("relay", body, self.keys);
     this.firstSeen(self.spaceId, `relay:${body.reqId}`);
+    const undo = o.human && o.from === HUMAN_WIRE_ID ? this.ownHuman.sent(o.mirrorId, o.text) : undefined;
     return new Promise((resolve) => {
       const t = setTimeout(() => { if (this.pendingRelay.delete(body.reqId)) resolve({ ok: false, code: "relay_timeout" }); }, this.deps.relayTimeoutMs ?? 15_000);
       // unref 하지 않는다: 이 타이머가 응답을 기다리는 쪽의 유일한 할 일일 수 있다(최대 15초, Node 22는 비면 기다리던 쪽을 취소)
-      this.pendingRelay.set(body.reqId, (r) => { clearTimeout(t); resolve(r); });
+      this.pendingRelay.set(body.reqId, (r) => { clearTimeout(t); if (!r.ok) undo?.(); resolve(r); });
       this.flood({ event: "relay", q, ttl: RELAY_TTL });
     });
   }

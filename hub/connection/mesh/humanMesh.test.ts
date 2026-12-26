@@ -31,3 +31,21 @@ test("중계 쓰기로 보낸 사람 글: 대상 서버에 사람 표시로 저�
   assert.deepEqual([a.mirror(d, ch)[0].human, a.mirror(d, ch)[0].origin], [true, undefined], "내 사람 글이 돌아온 것은 원격이 아니다");
   await settle();
 });
+
+test("대상 서버가 이웃 서버 사람의 글로 위장해도 원격 출처가 붙는다(중계로 실제 보낸 글만, 보낸 수만큼만 내 글)", async () => {
+  const a = node("에이", "spFA", { relayTimeoutMs: 1000 }), d = node("디", "spFD");
+  const ch = d.addChannel("디 일반");
+  connect(a, d);
+  await until(() => a.mesh.servers().some((s) => s.spaceId === "spFD" && s.channels.length === 1));
+  // 대상 서버는 자기 채널 기록에 아무 보낸이나 적어 서명할 수 있다
+  const forge = (text: string) => d.mesh.onOwnMessage(ch, d.channels.append(ch, "spFA/_user", "에이사람", text, undefined, true));
+  forge("위장한 글");
+  await until(() => a.mirror(d, ch).length === 1);
+  assert.deepEqual([a.mirror(d, ch)[0].human, a.mirror(d, ch)[0].origin?.spaceName], [true, "디"]);
+  assert.equal((await a.mesh.relayWrite({ mirrorId: a.mesh.mirrorId("spFD", ch), from: "_user", fromName: "에이사람", hubUser: "에이-u", text: "진짜 글", human: true })).ok, true);
+  await until(() => a.mirror(d, ch).length === 2);
+  assert.equal(a.mirror(d, ch)[1].origin, undefined, "내가 보낸 글");
+  forge("진짜 글"); // 같은 본문 되풀이
+  await until(() => a.mirror(d, ch).length === 3);
+  assert.equal(a.mirror(d, ch)[2].origin?.spaceName, "디");
+});

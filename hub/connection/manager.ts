@@ -10,6 +10,7 @@ import { decodeInvite, encodeInvite } from "../../shared/invite.js";
 import type { ProfileId } from "../../shared/cryptoProfile.js";
 import type { ConnEvent, ConnRequest, ConnRequestBody, RemoteAccount, SharedServer } from "../../shared/connProtocol.js";
 import { writeFileAtomic } from "../fsutil.js";
+import { OwnHumanPosts } from "./ownHuman.js";
 import { isSafeAccountId } from "../ids.js";
 import { validateName } from "../names.js";
 import type { AccountStore, Account } from "../accounts.js";
@@ -84,6 +85,7 @@ export class ConnectionManager implements ConnStatusSource {
   private peers = new Set<ConnPeer>();
   private memberAccounts = new Map<string, { uuid: string; name: string; description: string }[]>();
   private spaces = new Map<string, SpaceState>();
+  private ownHuman = new OwnHumanPosts();
   private tap: ((o: object) => void) | null = null;
   /** 방식 3(v3.0 5단계) 망 엔진·거버넌스·내가 거는 서버 연결. */
   private mesh: Mesh | null = null;
@@ -872,8 +874,9 @@ export class ConnectionManager implements ConnStatusSource {
       from: this.g(x.from, "conn_event", "from"),
       fromName,
       text,
-      // 다른 PC 사람 글은 늘 원격 출처와 함께. 이 PC의 사람이 쓴 글이 통신 서버를 거쳐 돌아온 것이면 출처 없이(내 사람 글)
-      ...(x.human === true && x.from === `${st.space.memberId}:${HUMAN_WIRE_ID}` ? {} : { origin: { scope: "remote" as const, spaceName: st.space.spaceName, hubUser } }),
+      // 다른 PC 사람 글은 늘 원격 출처와 함께. 이 PC의 사람이 방금 보낸 글이 돌아온 것으로 확인될 때만 출처 없이(내 사람 글)
+      // — 보낸이 칸은 서버가 적는 값이라 그것만으로 믿지 않는다
+      ...(x.human === true && x.from === `${st.space.memberId}:${HUMAN_WIRE_ID}` && this.ownHuman.take(ch.id, text) ? {} : { origin: { scope: "remote" as const, spaceName: st.space.spaceName, hubUser } }),
       ...(x.human === true ? { human: true as const } : {}),
     });
     if (!msg) return;
@@ -901,7 +904,9 @@ export class ConnectionManager implements ConnStatusSource {
     if (!st) return { ok: false, code: "channel_not_found" };
     if (!st.client.connected) return { ok: false, code: "connection_lost" };
     // 사람 글(채팅 4단계)은 human 칸을 더한다 — 옛 통신 서버는 모르는 칸이라 무시하고 보통 글로 저장한다
+    const undo = human ? this.ownHuman.sent(channelId, text) : undefined;
     const r = await st.client.request({ op: "c_send", channelId: rest.slice(i + 1), from: { uuid: from.uuid, name: from.name }, text, ...(human ? { human } : {}) });
+    if (!r.ok && r.code !== "connection_lost") undo?.(); // 끊긴 경우는 저장됐을 수 있어 남겨 둔다
     return r.ok ? { ok: true, seq: r.seq } : { ok: false, code: typeof r.code === "string" ? r.code : "send_failed" };
   }
 

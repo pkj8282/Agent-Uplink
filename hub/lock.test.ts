@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { startTestHub, TestClient, MemoryLockStore } from "./testing.js";
 import { LockManager, secretHashOf, gateFor, IDLE_MS, FRESH_MS } from "./lock.js";
-import { parseLockQuery } from "./lockStore.js";
+import { parseLockQuery, RegistryLockStore } from "./lockStore.js";
 import { helloResultOf, type HelloResult } from "./hello.js";
 import { base32Decode, newTotpSecret, totpCode } from "./totp.js";
 
@@ -202,4 +202,29 @@ test("명령별 필요한 증명과 Windows 결과 해석", () => {
   assert.equal(helloResultOf("DeviceNotPresent"), "unavailable");
   assert.equal(helloResultOf("RetriesExhausted"), "failed");
   assert.equal(helloResultOf(""), "failed");
+});
+
+/** 흉내 낸 reg.exe: tree에 있는 키만 보이고, denied에 든 키를 물으면 "없음"과 같은 종료 코드 1을 낸다. */
+function fakeReg(tree: string[], denied: string[] = []): RegistryLockStore {
+  const exit1 = () => { throw Object.assign(new Error("reg"), { status: 1 }); };
+  return new RegistryLockStore((file, args) => {
+    if (file.endsWith("whoami.exe")) return '"pc\\me","S-1-5-21-1"';
+    const key = args[1]!;
+    if (denied.includes(key) || !tree.includes(key)) return exit1();
+    const long = (k: string) => k.replace(/^HKLM/, "HKEY_LOCAL_MACHINE");
+    return ["", long(key), ...tree.filter((k) => k.slice(0, k.lastIndexOf("\\")) === key).map(long), ""].join("\r\n");
+  });
+}
+
+test("잠금 키: 없는 것이 확인될 때만 꺼짐, 있는데 읽지 못하면 잠긴 것으로 다룬다", { skip: process.platform !== "win32" }, () => {
+  const soft = "HKLM\\SOFTWARE", app = soft + "\\AgentUplink", root = app + "\\Lock", mine = root + "\\S-1-5-21-1";
+  const off = { method: null, events: [] };
+  assert.deepEqual(fakeReg([soft]).read(), off, "한 번도 켠 적 없음");
+  assert.deepEqual(fakeReg([soft, app, root]).read(), off, "껐거나 다른 사용자만 있음");
+  for (const denied of [[mine], [root, mine], [app, root, mine], [soft, app, root, mine]]) {
+    const store = fakeReg([soft, app, root, mine], denied);
+    assert.throws(() => store.read());
+    const m = new LockManager(store, async () => "ok" as HelloResult);
+    assert.equal(m.check(undefined, "session"), "locked", denied.join());
+  }
 });
