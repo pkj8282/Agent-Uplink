@@ -13,7 +13,7 @@ import type { AdminTarget } from "./adminClient.js";
 import type { LaunchInfo } from "./types.js";
 
 export type LaunchCheck = { ok: true; plan: LaunchInfo } | { ok: false; code: "no_launch_info" | "launch_untrusted" };
-export type SpawnLike = (cmd: string, args: readonly string[], opts: { shell: false; detached: true; stdio: "ignore"; windowsHide: true; env: NodeJS.ProcessEnv; cwd: string }) => { unref(): void; once(ev: "error", fn: (e: Error) => void): unknown };
+export type SpawnLike = (cmd: string, args: readonly string[], opts: { shell: false; detached: true; stdio: "ignore"; windowsHide: true; env: NodeJS.ProcessEnv; cwd: string }) => { unref(): void; once(ev: "error" | "exit", fn: () => void): unknown };
 
 const NODE_NAMES = new Set(["node.exe", "node"]);
 const ENTRY_NAMES = new Set(["index.js", "index.ts"]);
@@ -98,24 +98,37 @@ export function tcpUp(port: number, timeoutMs = 1500): Promise<boolean> {
   });
 }
 
+/** 띄운 Hub가 포트를 열 때까지 기다리는 한도. 보통 0.5초 안쪽이고, 느린 PC를 위해 넉넉히 둔다. */
+const LISTEN_WAIT_MS = 20_000;
+
 const inflight = new Map<string, Promise<{ ok: true; started: boolean } | { ok: false; code: string }>>();
 
-/** Hub를 띄운다. 이미 떠 있으면 started: false. 같은 데이터 폴더로 동시에 부르면 한 번만 실행한다. */
-export function startHub(target: AdminTarget, deps: { spawn?: SpawnLike; isUp?: () => Promise<boolean>; owners?: (paths: string[]) => Promise<boolean> } = {}): Promise<{ ok: true; started: boolean } | { ok: false; code: string }> {
+/** Hub를 띄우고 포트가 열릴 때까지 기다린다(그 뒤의 새로고침은 hello가 기다려 준다). 이미 떠 있으면 started: false. 같은 데이터 폴더로 동시에 부르면 한 번만 실행한다. */
+export function startHub(target: AdminTarget, deps: { spawn?: SpawnLike; isUp?: () => Promise<boolean>; owners?: (paths: string[]) => Promise<boolean>; waitMs?: number } = {}): Promise<{ ok: true; started: boolean } | { ok: false; code: string }> {
   const dataDir = target.dataDir ?? path.dirname(target.keyPath);
   const running = inflight.get(dataDir);
   if (running) return running;
   const p = (async () => {
-    if (await (deps.isUp ?? (() => tcpUp(target.port)))()) return { ok: true as const, started: false };
+    const isUp = deps.isUp ?? (() => tcpUp(target.port));
+    if (await isUp()) return { ok: true as const, started: false };
     const c = await launchStatus(dataDir, deps.owners);
     if (!c.ok) return { ok: false as const, code: c.code };
     const env: NodeJS.ProcessEnv = {};
     for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("ELECTRON_")) env[k] = v;
     Object.assign(env, c.plan.env);
     const child = (deps.spawn ?? (nodeSpawn as unknown as SpawnLike))(c.plan.execPath, [...c.plan.execArgv, c.plan.entry], { shell: false, detached: true, stdio: "ignore", windowsHide: true, env, cwd: path.dirname(c.plan.entry) });
-    child.once("error", () => { /* 실행 실패는 다음 새로고침에서 Hub 꺼짐으로 보인다 */ });
+    let gone = false;
+    child.once("error", () => { gone = true; });
+    child.once("exit", () => { gone = true; });
     child.unref();
-    return { ok: true as const, started: true };
+    const until = Date.now() + (deps.waitMs ?? LISTEN_WAIT_MS);
+    do {
+      const ended = gone; // 포트 경쟁에서 져서 끝났으면 다른 Hub가 듣고 있다 — 끝난 뒤 한 번 더 본다
+      if (await isUp()) return { ok: true as const, started: true };
+      if (ended) break;
+      await new Promise((r) => setTimeout(r, 100));
+    } while (Date.now() < until);
+    return { ok: false as const, code: "start_failed" };
   })().finally(() => inflight.delete(dataDir));
   inflight.set(dataDir, p);
   return p;

@@ -8,6 +8,7 @@ import { runDelete } from "./deleteFlow.js";
 import { createManageScreen } from "./manageScreen.js";
 import { createTrashScreen } from "./trashScreen.js";
 import { confirmDialog } from "./menu.js";
+import { createHubNotice, type ScreenContext } from "./screens.js";
 import { Element, Node } from "../../../hub/testDom.js";
 
 const body = new Element("body");
@@ -154,6 +155,45 @@ test("Hub가 꺼진 채 잠기면 잠금 화면에 'Hub 수동 시작'이 있다
   assert.ok(calls.includes("startHub()"));
   assert.equal(start.hidden, true);
   assert.equal(hidden(), true);
+});
+
+test("잠금 화면의 Hub 시작: 잠금 상태를 다시 읽을 때까지 '시작하는 중'이 남고, 실패하면 이유를 보인다", async () => {
+  await unlockedHello();
+  answers.lockState = () => ({ ok: false, hubDown: true, error: "꺼짐" });
+  onLock("locked");
+  await settle();
+  const g = gates()[0]!;
+  const start = buttons(g).find((b) => b.textContent === adminMsg("ko", "btn_hub_start"))!;
+  const msg = () => withClass(g, "mg-msg").at(-1)!.textContent;
+  answers.startHub = () => ({ ok: false, error: "시작 실패" });
+  start.fire("click");
+  await settle();
+  assert.deepEqual([msg(), start.disabled, start.hidden], ["시작 실패", false, false]);
+  let reply!: (v: unknown) => void;
+  answers.startHub = () => ({ ok: true, data: { started: true } });
+  answers.lockState = () => new Promise((r) => { reply = r; });
+  start.fire("click");
+  await settle();
+  assert.deepEqual([msg(), start.disabled], [adminMsg("ko", "hub_starting"), true]);
+  reply(lockReply(false));
+  await settle();
+  assert.deepEqual([msg(), start.hidden, hidden()], ["", true, true]);
+});
+
+test("Hub 안내 칸: 새로고침이 끝날 때까지 '시작하는 중'이 남고 단추가 꺼져 있다", async () => {
+  reset();
+  answers.startHub = () => ({ ok: true, data: { started: true } });
+  let done!: () => void;
+  const n = createHubNotice({ hub: () => ({ state: "off", detail: "", snapshot: null, conn: null }) } as unknown as ScreenContext, () => new Promise<void>((r) => { done = r; }));
+  const root = n.root as unknown as Element;
+  const b = buttons(root)[0]!;
+  const starting = () => root.all((e) => e.textContent === adminMsg("ko", "hub_starting")).length > 0;
+  b.fire("click");
+  await settle();
+  assert.deepEqual([starting(), b.disabled], [true, true]);
+  done();
+  await settle();
+  assert.deepEqual([starting(), b.disabled], [false, false]);
 });
 
 test("잠긴 뒤에 온 다시 인증 요구는 창을 열지 않고 false를 알린다", async () => {

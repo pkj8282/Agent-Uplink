@@ -307,8 +307,8 @@ export function createHubNotice(ctx: ScreenContext, retry: () => Promise<void>):
     n.button.disabled = true;
     n.msg.textContent = tr("hub_starting");
     const r = await window.admin.startHub();
+    if (r.ok) await retry(); // 화면이 바뀔 때까지 "시작하는 중"을 둔다
     n.msg.textContent = r.ok ? "" : r.error;
-    await retry();
     n.button.disabled = false;
     busy = false;
   });

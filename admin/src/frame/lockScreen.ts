@@ -123,8 +123,8 @@ function applyGate(): void {
     start.disabled = true;
     startMsg.textContent = tr("hub_starting");
     const r = await window.admin.startHub();
+    if (r.ok) await refreshLock(); // 화면이 바뀔 때까지 "시작하는 중"을 둔다
     startMsg.textContent = r.ok ? "" : r.error;
-    await refreshLock();
     start.disabled = false;
   });
   hubStart = start;

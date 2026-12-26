@@ -76,7 +76,7 @@ test("start_hub_uses_arg_array_without_shell: 셸 없이 인자 배열로, 진�
   fs.writeFileSync(entry, "");
   const d = dirWith(good({ entry, env: { UPLINK_TCP_PORT: "47999" } }), undefined, true);
   const f = fakeSpawn();
-  const r = await startHub(target(d), { spawn: f.spawn, isUp: async () => false, owners: async () => true });
+  const r = await startHub(target(d), { spawn: f.spawn, isUp: async () => f.calls.length > 0, owners: async () => true });
   assert.deepEqual(r, { ok: true, started: true });
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].cmd, process.execPath);
@@ -106,13 +106,30 @@ test("start_hub_twice_spawns_once: 동시에 두 번 눌러도 한 번만 띄운
   const f = fakeSpawn();
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
-  const isUp = async () => { await gate; return false; };
+  const isUp = async () => { await gate; return f.calls.length > 0; };
   const p1 = startHub(target(d), { spawn: f.spawn, isUp, owners: async () => true });
   const p2 = startHub(target(d), { spawn: f.spawn, isUp, owners: async () => true });
   release();
   const [r1, r2] = await Promise.all([p1, p2]);
   assert.equal(f.calls.length, 1);
   assert.deepEqual([r1.ok, r2.ok], [true, true]);
+});
+
+test("start_hub_waits_until_listening: 포트가 열린 뒤에야 끝난다(바로 새로고침해도 꺼짐으로 보이지 않게)", async () => {
+  const f = fakeSpawn();
+  let looks = 0;
+  const isUp = async () => f.calls.length > 0 && ++looks >= 3;
+  assert.deepEqual(await startHub(target(dirWith(good(), undefined, true)), { spawn: f.spawn, isUp, owners: async () => true }), { ok: true, started: true });
+  assert.equal(looks, 3);
+});
+
+test("start_hub_reports_failure: 띄운 Hub가 바로 끝나거나 한도 안에 포트를 열지 못하면 start_failed", async () => {
+  const d = dirWith(good(), undefined, true);
+  const exits: SpawnLike = () => ({ unref() { /* 없음 */ }, once(ev, fn) { if (ev === "exit") fn(); } });
+  const t0 = Date.now();
+  assert.deepEqual(await startHub(target(d), { spawn: exits, isUp: async () => false, owners: async () => true }), { ok: false, code: "start_failed" });
+  assert.ok(Date.now() - t0 < 5000, "끝난 것을 알면 한도까지 기다리지 않는다");
+  assert.deepEqual(await startHub(target(d), { spawn: fakeSpawn().spawn, isUp: async () => false, owners: async () => true, waitMs: 250 }), { ok: false, code: "start_failed" });
 });
 
 test("start_hub_real_spawn_reaches_hello: 실행 정보로 실제 Hub를 띄우면 관리 접속이 된다", async () => {
@@ -123,6 +140,7 @@ test("start_hub_real_spawn_reaches_hello: 실행 정보로 실제 Hub를 띄우�
   const probe = () => new Promise<boolean>((res) => { const s = net.connect(port, "127.0.0.1"); s.once("connect", () => { s.destroy(); res(true); }); s.once("error", () => res(false)); });
   const r = await startHub(target(d, port), { isUp: probe });
   assert.deepEqual(r, { ok: true, started: true });
+  assert.equal(await probe(), true, "끝났을 때 이미 듣고 있어야 함");
   let pid = 0;
   try {
     const c = new AdminClient({ port, keyPath: path.join(d, "admin.key"), clientKeyPath: path.join(d, "client.key"), dataDir: d, timeoutMs: 3000 });
@@ -171,7 +189,7 @@ test("start_hub_rejects_foreign_owner: 데이터 폴더·hub.json·표식의 소
 test("start_hub_sets_cwd_to_entry_dir: Hub는 진입 파일 폴더에서 실행(관리 앱 임시 폴더를 잡지 않게)", async () => {
   const d = securedDir(good());
   const f = fakeSpawn();
-  assert.deepEqual(await startHub(target(d), { spawn: f.spawn, isUp: async () => false, owners: async () => true }), { ok: true, started: true });
+  assert.deepEqual(await startHub(target(d), { spawn: f.spawn, isUp: async () => f.calls.length > 0, owners: async () => true }), { ok: true, started: true });
   assert.equal(f.calls[0].opts.cwd, path.dirname(HUB_ENTRY_TS));
 });
 
