@@ -16,6 +16,9 @@ import { nameSchema } from "./schemas.js";
 import { toolTexts } from "./tools.js";
 import { mcpMsg, type McpKey } from "./messages.js";
 import { registerWiki, wikiInstructions } from "./wiki.js";
+import { withUrgent } from "./urgent.js";
+import { WakeLoop, injectViaSocket, socketTarget } from "./wake.js";
+import { HookStateWriter, hookStateFile } from "./hookState.js";
 
 // --- 계정 부트스트랩 ---
 // UPLINK_ACCOUNT가 있으면 그 계정으로 고정(기존 동작). 없으면 use_account로 역할을 고를 때까지 로그인하지 않는다.
@@ -37,7 +40,27 @@ const T = toolTexts(REG_LANG);
 const WIKI_ON = readWiki(dataDir);
 const m = (key: McpKey, params?: object) => mcpMsg(client.lang(), key, params);
 
-const server = new McpServer({ name: "agent-uplink", version: "3.3.1" }, { instructions: T.instructions + (WIKI_ON ? wikiInstructions(REG_LANG) : "") });
+const server = new McpServer({ name: "agent-uplink", version: "3.4.0" }, { instructions: T.instructions + (WIKI_ON ? wikiInstructions(REG_LANG) : "") });
+
+// 채팅 5-1: 이 서버의 모든 도구 결과 끝에 안 읽은 긴급 글 알림을 붙인다(등록 전에 감싸 Wiki 도구까지 한 번에).
+{
+  const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
+  (server as unknown as { registerTool: (...a: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, cb: unknown) =>
+    register(name, config, withUrgent(cb as (a: unknown, x?: unknown) => Promise<ToolResultLike>, () => client.resultStatus(), () => client.lang()));
+}
+type ToolResultLike = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+// 채팅 5-2: 깨우기 — Claude Code가 이 프로세스에 자기 받은편지함 소켓을 줬을 때만. 켤지는 Hub 설정(계정·서버마다, 기본 꺼짐)이 정한다.
+const wakeTarget = socketTarget(process.env);
+if (wakeTarget) {
+  new WakeLoop({ poll: () => client.urgentPending(), send: (t) => injectViaSocket(wakeTarget, t), lang: () => client.lang() })
+    .start(Number(process.env.UPLINK_WAKE_INTERVAL_MS) > 0 ? Number(process.env.UPLINK_WAKE_INTERVAL_MS) : 3000);
+}
+
+// 채팅 5-3: 훅 플러그인(agent-uplink-urgent)이 읽을 세션 상태 파일 — Claude Code 세션 안에서 돌 때만. 수를 못 세면(계정 고르기 전·Hub 꺼짐) 파일을 지운다.
+const hookFile = hookStateFile(process.env);
+const hookState = hookFile ? new HookStateWriter({ file: hookFile, count: () => client.urgentCountOrThrow(), lang: () => client.lang() }) : null;
+hookState?.start(Number(process.env.UPLINK_WAKE_INTERVAL_MS) > 0 ? Number(process.env.UPLINK_WAKE_INTERVAL_MS) : 3000);
 
 // 도구 성격 표시(클라이언트가 삭제 전 확인을 띄우는 등에 쓴다). 관리 도구는 이 PC 안이라 openWorld false,
 // 메시지 도구(send·read·check·wait)는 v3.0부터 다른 PC(통신 서버)의 채널에도 닿으므로 openWorld true.
@@ -283,6 +306,25 @@ server.registerTool(
   }),
 );
 
+// item 12(주인 확정): AI 지우기는 도구 하나에 kind(message·dm·account). 늘 보이고, 대상별 스위치가 꺼져 있으면 Hub가 거절한다(F8).
+server.registerTool(
+  "delete",
+  {
+    description: T.tools.delete.description,
+    inputSchema: {
+      kind: z.enum(["message", "dm", "account"]).describe(T.tools.delete.params.kind),
+      channelId: z.string().min(1).max(256).optional().describe(T.tools.delete.params.channelId),
+      seq: z.number().int().positive().optional().describe(T.tools.delete.params.seq),
+      confirm: z.string().min(1).max(256).optional().describe(T.tools.delete.params.confirm),
+    },
+    annotations: DELETE,
+  },
+  gated(async ({ kind, channelId, seq, confirm }: { kind: "message" | "dm" | "account"; channelId?: string; seq?: number; confirm?: string }) => {
+    const r = await client.del(kind, { ...(channelId ? { channelId } : {}), ...(seq !== undefined ? { seq } : {}), ...(confirm ? { confirm } : {}) });
+    return r.ok ? text(m(kind === "message" ? "message_deleted" : kind === "dm" ? "dm_deleted" : "account_deleted")) : text(session.explainError(r), true);
+  }),
+);
+
 server.registerTool(
   "send",
   {
@@ -290,11 +332,12 @@ server.registerTool(
     inputSchema: {
       channelId: z.string().min(1).max(256).describe(T.tools.send.params.channelId),
       text: z.string().min(1).max(MAX_TEXT_LENGTH).describe(T.tools.send.params.text),
+      urgent_request: z.boolean().optional().describe(T.tools.send.params.urgent_request),
     },
     annotations: MSG_WRITE,
   },
-  gated(async ({ channelId, text: body }: { channelId: string; text: string }) => {
-    const r = await client.send(channelId, body);
+  gated(async ({ channelId, text: body, urgent_request }: { channelId: string; text: string; urgent_request?: boolean }) => {
+    const r = await client.send(channelId, body, urgent_request === true);
     return r.ok ? text(m("sent", { seq: r.seq })) : text(session.explainError(r), true);
   }),
 );
@@ -356,6 +399,7 @@ if (WIKI_ON) {
  */
 function exitWhenHostLeaves(): void {
   const leave = () => {
+    hookState?.stop(); // 훅이 끝난 세션의 옛 수를 알리지 않게
     client.close();
     process.exit(0);
   };

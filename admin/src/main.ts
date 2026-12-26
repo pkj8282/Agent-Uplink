@@ -1,18 +1,24 @@
-import { app, BrowserWindow, ipcMain, shell } from "electron";
+import { app, BrowserWindow, ipcMain, shell, clipboard, screen, safeStorage, powerMonitor } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AdminClient, HubNotRunningError, HubOpError, resolveAdminTarget, toResult } from "./adminClient.js";
 import { launchStatus, startHub } from "./hubStart.js";
 import { isTrustedFrame } from "./ipcGuard.js";
-import { isViewerUrl } from "./auth.js";
-import type { ConfigPatch, IpcResult, MeshCaseChoice, MeshCommand, RestoreInput } from "./types.js";
+import { keepWindowState, MIN_SIZE, placeWindow, readWindowState, windowStateFile } from "./windowState.js";
+import type { ConfigPatch, IpcResult, LockEvent, MeshCaseChoice, MeshCommand, RestoreInput } from "./types.js";
+import { createLockController, gated, lockNowFor, openViewer, watchPowerLock } from "./lockController.js";
+import { currentSid, readUacPolicy, runElevated, type UacPolicy } from "./lockElevate.js";
 import { effectiveLang, type Lang } from "./i18n.js";
 import { readLanguageFile, writeLanguageFile } from "./langFile.js";
 import { adminMsg, type AdminKey } from "./messages.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const indexFile = path.join(here, "renderer", "index.html");
+// 새 UI가 기본이다(지우기 6단계, 결정 E10). 옛 화면은 한 판 동안 --old-ui로 남긴다. --new-ui는 예전 실행 방법과 맞추려고 받기만 한다.
+// 저장 폴더는 미리 보기 때처럼 나눠 둔다 — 옛 화면의 기억(목록·보안 확인)을 건드리지 않고, 둘을 함께 켜도 섞이지 않게.
+const newUi = !process.argv.includes("--old-ui");
+if (newUi) app.setPath("userData", `${app.getPath("userData")}-new-ui`);
+const indexFile = path.join(here, newUi ? "frame" : "renderer", "index.html");
 // 창·작업 표시줄 아이콘(logo.svg → build/icon.png, 빌드 때 dist로 복사됨). exe 아이콘은 electron-builder의 win.icon.
 const windowIcon = path.join(here, "icon.png");
 const target = resolveAdminTarget(process.env);
@@ -34,10 +40,73 @@ function handle(channel: string, fn: (arg: unknown) => Promise<IpcResult<unknown
   ipcMain.handle(channel, (e, arg: unknown) => {
     const wc = mainWindow?.webContents;
     return wc && isTrustedFrame(e.sender, e.senderFrame, { webContents: wc, mainFrame: wc.mainFrame })
-      ? fn(arg)
+      ? gate(() => fn(arg))
       : { ok: false, error: msg("untrusted_call"), hubDown: false };
   });
 }
+
+// ───── 관리 잠금 ─────
+const lockEvent = (event: LockEvent): void => { mainWindow?.webContents.send("lock:event", event); };
+let reauthWait: { promise: Promise<boolean>; done: (ok: boolean) => void } | null = null;
+/** 화면에 다시 인증 창을 띄우고 끝나기를 기다린다(동시에 여럿이면 창 하나를 같이 기다린다). */
+function askReauth(): Promise<boolean> {
+  if (!reauthWait) {
+    let done!: (ok: boolean) => void;
+    const promise = new Promise<boolean>((r) => { done = (ok) => { reauthWait = null; r(ok); }; });
+    reauthWait = { promise, done };
+    lockEvent("reauth");
+  }
+  return reauthWait.promise;
+}
+
+const gate = (run: () => Promise<IpcResult<unknown>>) => gated(run, {
+  askReauth: newUi ? askReauth : null,
+  lockStatus: () => client.lockStatus(),
+  onLocked: () => lockEvent("locked"),
+  lockedMessage: () => msg("lk_locked_abort"),
+});
+
+let uacCache: Promise<UacPolicy> | null = null;
+const lock = createLockController({
+  client,
+  dir: app.getPath("userData"),
+  encrypt: (text) => safeStorage.encryptStringAsync(text),
+  decrypt: async (data) => (await safeStorage.decryptStringAsync(data)).result,
+  elevate: runElevated,
+  sid: currentSid,
+  uac: () => (uacCache ??= readUacPolicy()), // 앱 시작 때 한 번 읽는다
+  msg: (key) => msg(key),
+});
+
+/** Windows 확인 창을 이 창 위에 띄우기 위한 핸들. */
+const windowHandle = (): string => (mainWindow ? String(mainWindow.getNativeWindowHandle().readUInt32LE(0)) : "0");
+
+const lockNow = lockNowFor(client, () => lockEvent("locked"));
+
+const IDLE_LOCK_SECONDS = 600;
+/** 화면 잠금·절전이거나 PC를 10분 동안 안 쓰면 잠근다. 쓰는 동안에는 Hub의 세션을 살려 둔다. */
+function watchIdle(): void {
+  watchPowerLock(powerMonitor, lockNow);
+  setInterval(() => {
+    if (!client.hasSession) return;
+    const idle = powerMonitor.getSystemIdleTime();
+    if (idle >= IDLE_LOCK_SECONDS) lockNow();
+    else if (idle < 60) void client.touch().catch(() => lockNow());
+  }, 20_000);
+}
+
+handle("admin:lockState", () => toResult(async () => { const v = await lock.view(); ensureHold(); return v; }));
+handle("admin:lockUnlock", (code) => toResult(() => lock.unlock(code, windowHandle())));
+handle("admin:lockReauth", (code) => toResult(() => lock.reauth(code, windowHandle())));
+handle("admin:lockReauthDone", async (ok) => { reauthWait?.done(ok === true); return { ok: true, data: undefined }; });
+handle("admin:lockEnrollStart", () => toResult(() => lock.enrollStart()));
+handle("admin:lockEnable", (arg) => toResult(() => {
+  const o = asObj(arg);
+  if (o.method !== "hello" && o.method !== "otp") throw new Error(msg("invalid_target"));
+  return lock.enable(o.method === "otp" ? { method: "otp", secret: asStr(o.secret, 64), code: asStr(o.code, 16) } : { method: "hello" }, windowHandle());
+}));
+handle("admin:lockDisable", () => toResult(() => lock.disable()));
+handle("admin:lockRecover", () => toResult(() => lock.recover()));
 
 // Hub가 값을 재검증하므로 patch는 그대로 전달한다.
 // 스모크 전용: 새로고침 응답을 늦춰 inert 중 포커스 소실·복원을 재현한다(UPLINK_ADMIN_SMOKE와 함께일 때만).
@@ -54,9 +123,10 @@ function ensureHold(): void {
     void h.closed.then(() => { if (held === h) held = null; });
   }, () => { /* Hub 꺼짐 등 — 다음 새로고침에서 다시 */ }).finally(() => { holding = false; });
 }
-handle("admin:snapshot", async () => {
+handle("admin:snapshot", async (arg) => {
   if (smokeSnapshotDelay > 0) await new Promise((r) => setTimeout(r, smokeSnapshotDelay));
-  const r = await toResult(() => client.snapshot());
+  const withTrash = (arg as { withTrash?: unknown } | undefined)?.withTrash !== false;
+  const r = await toResult(() => client.snapshot({ withTrash }));
   if (r.ok) ensureHold();
   return r;
 });
@@ -70,12 +140,54 @@ handle("admin:restoreTrash", (arg) => {
   return toResult(() => client.restoreTrash(asId(a.id), a.confirmRename === true));
 });
 handle("admin:emptyTrash", () => toResult(() => client.emptyTrash()));
-// 뷰어는 같은 Windows 사용자만 열 수 있다: 인증된 Hub에서 1회용 티켓을 받아 기본 브라우저로 연다(형식 검사 후).
-handle("admin:openViewer", (page) => toResult(async () => {
-  const url = await client.viewerTicket(page === "wiki" ? "wiki" : undefined);
-  if (!isViewerUrl(url)) throw new Error(msg("bad_viewer_url"));
-  await shell.openExternal(url);
+// 채팅 2단계: 사람 글. 길이·쓸 수 있는 곳은 Hub가 본다.
+handle("admin:send", (arg) => toResult(() => {
+  const a = (arg ?? {}) as Record<string, unknown>;
+  return client.send(asId(a.channelId), asStr(a.text), a.urgent === true);
 }));
+// 사용자 DM 2단계: 사람이 AI에게 DM을 건다(AI 하나당 하나 — Hub가 정한다).
+// 새 UI "ID 복사": 화면에 초점이 없어도 되게 본체에서 클립보드에 쓴다(짧은 글자만).
+handle("admin:copyText", async (text) => {
+  if (typeof text !== "string" || text.length === 0 || text.length > 1000) return { ok: false, error: msg("invalid_target"), hubDown: false };
+  clipboard.writeText(text);
+  return { ok: true, data: undefined };
+});
+handle("admin:openDm", (uuid) => toResult(() => client.openDm(asId(uuid))));
+handle("admin:markRead", (arg) => toResult(() => {
+  const a = (arg ?? {}) as Record<string, unknown>;
+  return client.markRead(asId(a.channelId), asSeq(a.seq));
+}));
+handle("admin:raise", (arg) => toResult(() => {
+  const a = (arg ?? {}) as Record<string, unknown>;
+  return client.raise(asId(a.channelId), asSeq(a.seq));
+}));
+// 채팅 3단계: 사람 글 고치기·지우기. 누구 글인지·쓸 수 있는 곳은 Hub가 본다.
+function asSeq(v: unknown): number {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) throw new Error(msg("invalid_target"));
+  return v;
+}
+handle("admin:editMessage", (arg) => toResult(() => {
+  const a = (arg ?? {}) as Record<string, unknown>;
+  return client.editMessage(asId(a.channelId), asSeq(a.seq), asStr(a.text));
+}));
+handle("admin:deleteMessage", (arg) => toResult(() => {
+  const a = (arg ?? {}) as Record<string, unknown>;
+  return client.deleteMessage(asId(a.channelId), asSeq(a.seq));
+}));
+// 새 UI 채팅(보기): 번호는 유한한 수만 넘긴다(값 범위는 Hub가 다시 본다).
+handle("admin:read", (arg) => toResult(() => {
+  const a = (arg ?? {}) as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  return client.read({ channelId: asId(a.channelId), before: num(a.before), after: num(a.after), limit: num(a.limit) });
+}));
+// 새 UI Wiki(보기만): 명령 이름은 셋만 넘긴다. 인자는 Hub가 다시 검사한다.
+handle("admin:wiki", (arg) => toResult(() => {
+  const a = asObj(arg);
+  const read = a.read === "search" || a.read === "read" ? a.read : "explore";
+  return client.wiki(read, asObj(a.args));
+}));
+// 뷰어는 같은 Windows 사용자만 열 수 있다: 인증된 Hub에서 1회용 티켓을 받아 기본 브라우저로 연다(잠김·형식 검사 — lockController.openViewer).
+handle("admin:openViewer", (page) => toResult(() => openViewer(client, page, { open: (url) => shell.openExternal(url), msg: (key) => msg(key) })));
 // Hub 수동 시작(v3.1): hub.json의 실행 정보를 검사한 뒤 MCP와 같은 방식으로 띄운다. 이미 떠 있으면 아무것도 안 함.
 handle("admin:startHub", () => toResult(async () => {
   const r = await startHub(target);
@@ -218,14 +330,18 @@ handle("admin:connStoragePruneSet", (arg) => toResult(() => {
 handle("admin:connDeleteServer", (id) => toResult(() => client.connDeleteServer(asId(id))));
 handle("admin:connDeleteChannel", (id) => toResult(() => client.connDeleteChannel(asId(id))));
 
+// 창 크기·위치·최대화 기억(windowState.ts).
+const windowFile = windowStateFile({ newUi, env: process.env, argv: process.argv, userData: app.getPath("userData") });
+
 function createWindow(): BrowserWindow {
+  const primary = screen.getPrimaryDisplay();
+  const place = windowFile ? placeWindow(readWindowState(windowFile), [primary, ...screen.getAllDisplays().filter((d) => d.id !== primary.id)].map((d) => d.workArea)) : null;
+  const { maximized = false, ...bounds } = place ?? {};
   const win = new BrowserWindow({
     icon: windowIcon,
-    width: 1160, // v3.1: 왼쪽 목록(180px)만큼 넓혀 본문 폭은 예전(980)과 비슷하게
-    height: 700,
-    minWidth: 860,
-    minHeight: 480,
-    title: msg("window_title"),
+    // v3.1: 왼쪽 목록(180px)만큼 넓혀 본문 폭은 예전(980)과 비슷하게
+    ...(newUi ? { width: 1280, height: 800, ...bounds, minWidth: MIN_SIZE.width, minHeight: MIN_SIZE.height } : { width: 1160, height: 700, minWidth: 860, minHeight: 480 }),
+    title: msg(newUi ? "fr_window_title" : "window_title"),
     webPreferences: {
       preload: path.join(here, "preload.cjs"),
       contextIsolation: true,
@@ -234,8 +350,9 @@ function createWindow(): BrowserWindow {
     },
   });
   mainWindow = win; // loadFile 전에 지정해야 첫 로드의 IPC도 신뢰된다
-  win.on("closed", () => { mainWindow = null; held?.close(); held = null; });
+  win.on("closed", () => { mainWindow = null; held?.close(); held = null; client.dropSession(); reauthWait?.done(false); });
   win.removeMenu();
+  if (windowFile) keepWindowState(win, windowFile, maximized);
   // 로컬 관리 UI 전용: 새 창·외부 탐색 차단
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (e) => e.preventDefault());
@@ -384,6 +501,7 @@ app.setAppUserModelId("dev.agentuplink.admin");
 
 void app.whenReady().then(() => {
   const win = createWindow();
+  watchIdle();
   const smokeOut = process.env.UPLINK_ADMIN_SMOKE;
   if (smokeOut) runSmoke(win, smokeOut);
 });

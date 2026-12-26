@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeFrame, FrameDecoder } from "../shared/framing.js";
-import { MAGIC, PROTOCOL_VERSION, DEFAULT_TCP_PORT, Response } from "../shared/protocol.js";
+import { MAGIC, PROTOCOL_VERSION, DEFAULT_TCP_PORT, Response, type InboxItem } from "../shared/protocol.js";
 import { newNonce, isNonce, clientProof, hubProof, proofEquals } from "../shared/auth.js";
 import { readClientKey, resolveDataDir, clientKeyPath } from "../shared/clientKey.js";
 import { currentLang } from "../shared/langConfig.js";
@@ -24,6 +24,8 @@ export interface HubClientOptions {
   nodeArgs?: string[];
   /** client.key가 있는 데이터 폴더. 기본: Hub와 같은 env 규칙. */
   dataDir?: string;
+  /** Hub를 띄운 뒤 접속을 기다리는 시간(ms). 기본 3초(배포본은 빌드된 js라 충분). 시험은 tsx 컴파일·PC 부하 때문에 늘린다. */
+  spawnWaitMs?: number;
 }
 
 interface Pending {
@@ -49,6 +51,7 @@ export class HubClient {
   private pending = new Map<number, Pending>();
   private connecting: Promise<void> | null = null;
 
+  private readonly spawnWaitMs: number;
   constructor(opts: HubClientOptions) {
     this.port = opts.port ?? DEFAULT_TCP_PORT;
     this.account = opts.accountUuid
@@ -58,6 +61,7 @@ export class HubClient {
       opts.hubEntry ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "hub", "index.js");
     this.nodeArgs = opts.nodeArgs ?? [];
     this.dataDir = opts.dataDir ?? resolveDataDir(process.env);
+    this.spawnWaitMs = opts.spawnWaitMs ?? 3000;
   }
 
   /** 표시 언어: 매번 데이터 폴더 config.json을 읽는다(관리 앱에서 바꾸면 다음 호출부터). */
@@ -107,8 +111,37 @@ export class HubClient {
   async createChannel(serverId: string, name: string): Promise<Response> { await this.ensureConnected(); return this.request("create_channel", { serverId, name }); }
   async listChannels(serverId: string): Promise<Response> { await this.ensureConnected(); return this.request("list_channels", { serverId }); }
   async deleteChannel(channelId: string): Promise<Response> { await this.ensureConnected(); return this.request("delete_channel", { channelId }); }
+  async del(kind: "message" | "dm" | "account", p: { channelId?: string; seq?: number; confirm?: string }): Promise<Response> { await this.ensureConnected(); return this.request("delete", { kind, ...p }); }
   async deleteServer(serverId: string): Promise<Response> { await this.ensureConnected(); return this.request("delete_server", { serverId }); }
-  async send(channelId: string, text: string): Promise<Response> { await this.ensureConnected(); return this.request("send", { channelId, text }); }
+  async send(channelId: string, text: string, urgentRequest = false): Promise<Response> { await this.ensureConnected(); return this.request("send", { channelId, text, ...(urgentRequest ? { urgentRequest: true } : {}) }); }
+  /** 채팅 5-2: 깨우기로 알릴 긴급 글. 계정을 고른 뒤에만(연결이 끊겼으면 다시 잇는다). */
+  async urgentPending(): Promise<InboxItem[]> {
+    if (!this.account) return [];
+    await this.ensureConnected();
+    const r = await this.request("urgent_pending", {});
+    return r.ok && Array.isArray(r.items) ? r.items : [];
+  }
+  /** 채팅 5-3: 훅 상태 파일용 — 계정을 고르기 전이거나 연결이 없으면 던진다(모른다와 0을 구별). */
+  async urgentCountOrThrow(): Promise<number> {
+    if (!this.account) throw new Error("not_ready");
+    await this.ensureConnected(); // 계정을 골랐으면 끊겼어도 다시 잇는다
+    const r = await this.request("urgent_status", {});
+    if (!r.ok || typeof r.count !== "number") throw new Error("urgent_status_failed");
+    return r.count;
+  }
+  /** 채팅 5-1: 안 읽은 긴급 글 수. 연결돼 있고 계정을 고른 뒤에만 묻는다(아니면 0 — 알림 때문에 연결을 새로 열지 않는다). */
+  async urgentCount(): Promise<number> {
+    if (!this.sock || this.sock.destroyed || !this.account) return 0;
+    const r = await this.request("urgent_status", {});
+    return r.ok && typeof r.count === "number" ? r.count : 0;
+  }
+
+  /** 도구 결과 끝에 붙일 것: 긴급 글 수 + 지우기·되살리기 알림(꺼내면 Hub에서 지워진다, 새 UI 지우기 1단계). 옛 Hub는 알림이 없다. */
+  async resultStatus(): Promise<{ count: number; notices: string[] }> {
+    if (!this.sock || this.sock.destroyed || !this.account) return { count: 0, notices: [] };
+    const r = await this.request("urgent_status", { takeNotices: true });
+    return { count: r.ok && typeof r.count === "number" ? r.count : 0, notices: r.ok && Array.isArray(r.notices) ? r.notices.filter((x): x is string => typeof x === "string") : [] };
+  }
   async read(channelId: string, limit?: number): Promise<Response> { await this.ensureConnected(); return this.request("read", { channelId, limit }); }
   async wiki(op: string, params: object): Promise<Response> { await this.ensureConnected(); return this.request(op, params); }
   async check(): Promise<Response> { await this.ensureConnected(); return this.request("check", {}); }
@@ -171,7 +204,7 @@ export class HubClient {
   }
 
   private async retryConnect(): Promise<net.Socket> {
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < Math.ceil(this.spawnWaitMs / 100); i++) {
       await delay(100);
       try { return await this.connectOnce(); } catch { /* 재시도 */ }
     }

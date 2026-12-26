@@ -86,9 +86,11 @@ export const wikiScript = (lang: Lang): string => `
   function h(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
   function act(cls, text, fn) { const b = h("button", cls, text); b.type = "button"; b.addEventListener("click", fn); return b; }
   async function ask(op, args) {
-    const r = await fetch("/wiki" + q() + "&op=" + op + "&q=" + encodeURIComponent(JSON.stringify(args)));
+    // The browser's own network and parse errors are not shown.
+    const noReply = () => { throw new Error(WT.no_reply); };
+    const r = await fetch("/wiki" + q() + "&op=" + op + "&q=" + encodeURIComponent(JSON.stringify(args))).catch(noReply);
     if (r.status === 401) { showAuth(); throw new Error("auth"); }
-    const j = await r.json();
+    const j = await r.json().catch(noReply);
     if (!r.ok) throw new Error(j.error || String(r.status));
     return j;
   }
@@ -100,11 +102,27 @@ export const wikiScript = (lang: Lang): string => `
   const state = (c) => h("span", c ? "ok" : "no", c ? WT.confirmed : WT.not_confirmed);
   const countText = (c) => tt("counts", c.items, c.contents) + " · " + tt("confirmed_n", c.confirmed) + (c.links ? " · " + tt("links_n", c.links) : "");
 
+  const notes = new WeakMap();
+  // A button that reads from the hub tells right after itself when the read fails.
+  async function attempt(at, fn) {
+    if (notes.has(at)) notes.get(at).remove();
+    try { await fn(); }
+    catch (e) {
+      const note = h("p", "note", e.message === "auth" ? authNote.textContent : WT.failed + ": " + e.message);
+      notes.set(at, note); at.after(note);
+    }
+  }
+  // A "read more" button: not pressed twice while waiting, and it stays when the read fails.
+  function reader(cls, text, fn) {
+    const b = act(cls, text, async () => { b.disabled = true; await attempt(b, () => fn(b)); b.disabled = false; });
+    return b;
+  }
+
   function frame(crumbs, query) {
     const bar = h("div", "bar"), nav = h("nav", "crumbs"), form = h("form"), input = h("input");
     nav.append(act("", WT.home, () => go("w")));
     for (const c of crumbs) { nav.append(document.createTextNode(" › "), c.hash ? act("", c.text, () => go(c.hash)) : h("span", "", c.text)); }
-    input.type = "search"; input.placeholder = WT.search; input.setAttribute("aria-label", WT.search); input.value = query || "";
+    input.type = "search"; input.placeholder = WT.search; input.setAttribute("aria-label", WT.search); input.value = query || ""; input.maxLength = 1000;
     const find = h("button", "btn", WT.search_button); find.type = "submit";
     form.append(input, find);
     form.addEventListener("submit", (e) => { e.preventDefault(); if (input.value.trim()) go("w/q/" + encodeURIComponent(input.value.trim())); });
@@ -155,17 +173,36 @@ export const wikiScript = (lang: Lang): string => `
     const pr = h("section", "promise"); pr.append(h("b", "", WT.promise));
     for (const c of s.promise) {
       if (c.body !== undefined) { if (s.promise.length > 1) pr.append(h("div", "dim", c.title)); pr.append(h("div", "text", c.body)); }
-      else pr.append(act("link", c.title, async (e) => { const at = e.currentTarget; const r = await ask("read", { ids: [c.uuid] }); at.replaceWith(h("div", "dim", c.title), h("div", "text", r.parts[0].body)); }));
+      else pr.append(reader("link", c.title, async (at) => { const r = await ask("read", { ids: [c.uuid] }); if (!r.parts.length) throw new Error(WT.gone); at.replaceWith(h("div", "dim", c.title), h("div", "text", r.parts[0].body)); }));
     }
     main.append(pr);
     const numbers = h("section"), table = h("section"), cell = h("section");
     main.append(numbers, table, cell, ...broken(s.problems));
 
     const values = (axis, used) => [...new Set([...s.axes[axis].values.keys(), ...used])].sort((a, b) => a - b);
+    const copy = (l) => ({ ...l, where: { ...l.where } });
+    let onScreen = copy(v); // the picks the screen shows now
+    let drawNo = 0; // a late answer must not cover a later pick
+    let resets = []; // put the select boxes back to what the screen shows
+    // Change a pick and draw again. When that fails, go back to the picks on screen.
+    function choose(at, set) {
+      set();
+      const mine = drawNo + 1;
+      void attempt(at, async () => {
+        try { await draw(); }
+        catch (e) {
+          if (my !== ticket || mine !== drawNo) return; // left this screen or picked again
+          Object.assign(v, copy(onScreen));
+          for (const reset of resets) reset();
+          throw e;
+        }
+      });
+    }
     const picker = (label, now, options, set) => {
       const l = h("label", "", label + " "), e = h("select");
       for (const o of options) { const x = h("option", "", o[1]); x.value = String(o[0]); e.append(x); }
-      e.value = String(now); e.addEventListener("change", () => { set(Number(e.value)); v.cell = null; void draw(); });
+      e.value = String(now); resets.push(() => { e.value = String(now); });
+      e.addEventListener("change", () => choose(l.parentElement, () => { set(Number(e.value)); v.cell = null; }));
       l.append(e); return l;
     };
     const axesList = s.axes.map((a, i) => [i, axisName(a, i)]);
@@ -173,12 +210,21 @@ export const wikiScript = (lang: Lang): string => `
     for (let i = 0; i < Math.min(n, 12); i++) if (!s.axes[i].values.length) numbered.set(i, (await groups(uuid, [i], {})).map((g) => [g.place[0].value, String(g.place[0].value)]));
     if (my !== ticket) return;
 
+    // Draw only after everything is read, so a failure leaves the screen as it is.
     async function draw() {
+      const mine = ++drawNo;
       const where = {}; for (const k of Object.keys(v.where)) where[k] = [v.where[k]];
       const gridWhere = { ...where }; delete gridWhere[v.row]; delete gridWhere[v.col];
       const others = { ...where }; delete others[v.by];
-      const [nums, cells] = await Promise.all([n ? groups(uuid, [v.by], others) : [], n ? groups(uuid, v.col < 0 ? [v.row] : [v.row, v.col], gridWhere) : []]);
-      if (my !== ticket) return;
+      let inCellWhere = n ? null : gridWhere;
+      if (n && v.cell !== null) {
+        const k = v.cell.split(",").map(Number);
+        inCellWhere = { ...gridWhere, [v.row]: [k[0]] };
+        if (v.col >= 0) inCellWhere[v.col] = [k[1]];
+      }
+      const [nums, cells, inCell] = await Promise.all([n ? groups(uuid, [v.by], others) : [], n ? groups(uuid, v.col < 0 ? [v.row] : [v.row, v.col], gridWhere) : [], inCellWhere ? ask("explore", { uuid: uuid, where: inCellWhere }) : null]);
+      if (my !== ticket || mine !== drawNo) return;
+      resets = [];
       if (n) {
         numbers.replaceChildren(h("h3", "", WT.numbers));
         const pick = h("div", "picks"); pick.append(picker(WT.numbers_by, v.by, axesList, (x) => { v.by = x; })); numbers.append(pick);
@@ -186,7 +232,7 @@ export const wikiScript = (lang: Lang): string => `
         for (const x of values(v.by, byValue.keys())) {
           const g = byValue.get(x) || { items: 0, contents: 0, confirmed: 0, links: 0 }, a = s.axes[v.by];
           const on = v.where[v.by] === x;
-          const b = act("num", undefined, () => { if (on) delete v.where[v.by]; else v.where[v.by] = x; v.cell = null; void draw(); });
+          const b = act("num", undefined, () => choose(b, () => { if (on) delete v.where[v.by]; else v.where[v.by] = x; v.cell = null; }));
           b.setAttribute("aria-pressed", String(on));
           const name = h("span", "", valueName(a, x)); if (a.values[x] && a.values[x].note) name.append(h("small", "", a.values[x].note));
           const track = h("span", "track"), ok = h("i", "ok"), rest = h("i");
@@ -204,6 +250,7 @@ export const wikiScript = (lang: Lang): string => `
           pick.append(picker(axisName(a, i), v.where[i] === undefined ? -1 : v.where[i], [[-1, WT.all], ...(numbered.get(i) || a.values.map((_, x) => [x, valueName(a, x)]))], (x) => { if (x < 0) delete v.where[i]; else v.where[i] = x; }));
         });
         table.append(pick, h("p", "dim", WT.pick_cell));
+        const sc = h("div", "scroll");
         const at = new Map(cells.map((g) => [g.place.map((p) => p.value).join(), g]));
         const keep = (axis, list) => (v.where[axis] === undefined ? list : list.filter((x) => x === v.where[axis]));
         const rows = keep(v.row, values(v.row, cells.map((g) => g.place[0].value)));
@@ -218,7 +265,7 @@ export const wikiScript = (lang: Lang): string => `
             const td = h("td"), key = c === null ? String(r) : r + "," + c, g = at.get(key);
             if (!g) td.append(h("span", "hole", WT.empty));
             else {
-              const b = act(g.items ? "" : "only", undefined, () => { v.cell = key; void draw(); });
+              const b = act(g.items ? "" : "only", undefined, () => choose(sc, () => { v.cell = key; }));
               b.append(h("div", "", g.items ? tt("counts", g.items, g.contents) : tt("links_n", g.links)), h("small", "", tt("confirmed_n", g.confirmed) + (g.items && g.links ? " · " + tt("links_n", g.links) : "")));
               b.setAttribute("aria-pressed", String(v.cell === key)); td.append(b);
             }
@@ -226,21 +273,18 @@ export const wikiScript = (lang: Lang): string => `
           }
           body.append(line);
         }
-        t.append(head, body); const sc = h("div", "scroll"); sc.append(t); table.append(sc);
+        t.append(head, body); sc.append(t); table.append(sc);
       }
-      await fill(gridWhere);
+      cell.replaceChildren();
+      if (inCell) fill(inCellWhere, inCell);
+      onScreen = copy(v);
     }
 
-    async function fill(gridWhere) {
-      cell.replaceChildren();
-      if (n && v.cell === null) return;
-      const w = { ...gridWhere };
-      if (n) { const k = v.cell.split(",").map(Number); w[v.row] = [k[0]]; if (v.col >= 0) w[v.col] = [k[1]]; }
-      const r = await ask("explore", { uuid: uuid, where: w }); if (my !== ticket) return;
+    function fill(w, r) {
       cell.append(h("h3", "", n ? WT.in_cell : WT.items));
       let shown = 0;
       const more = (list) => { for (const i of list) { const b = act("open", undefined, () => go("w/i/" + i.uuid)); b.append(h("b", "", i.title)); if (i.summary) b.append(h("span", "", i.summary)); b.append(h("span", "", placeText(i.place) + " · " + tt("confirmed_n", i.confirmed + "/" + i.contents))); cell.insertBefore(b, end); } shown += list.length; end.hidden = shown >= r.total; end.textContent = tt("more", r.total - shown); };
-      const end = act("btn", "", async () => { more((await ask("explore", { uuid: uuid, where: w, offset: shown })).items); });
+      const end = reader("btn", "", async () => { more((await ask("explore", { uuid: uuid, where: w, offset: shown })).items); });
       cell.append(end); more(r.items);
       links(cell, r.links, r.linksMore);
       if (n) cell.scrollIntoView({ block: "nearest" });
@@ -263,12 +307,12 @@ export const wikiScript = (lang: Lang): string => `
     if (p.confirmed) a.append(h("div", "dim", tt("how", p.confirmed.how, p.confirmed.byName)));
     a.append(h("div", "text", p.body));
     if (p.also) { const d = h("div", "dim", WT.also + ": "); d.append(document.createTextNode(p.also.map((x) => "[" + placeText(x) + "]").join(" "))); a.append(d); }
-    const b = act("link", WT.history, async () => {
+    const b = reader("link", WT.history, async (at) => {
       const old = [];
       for (let before = p.rev; before !== undefined;) { const r = await ask("read", { ids: [p.uuid], history: true, before: before }); old.push(...r.parts); before = r.before; }
       const box = h("div"); if (!old.length) box.append(h("p", "dim", WT.history_none));
       for (const o of old) { const d = h("div", "old"); d.append(h("b", "", tt("history_rev", o.rev) + (o.title !== p.title ? " · " + o.title : "")), h("div", "dim", tt("by", o.byName, when(o.at))), h("div", "text", o.body)); box.append(d); }
-      b.replaceWith(box);
+      at.replaceWith(box);
     });
     if (p.rev > 1) a.append(b);
     return a;
@@ -282,9 +326,10 @@ export const wikiScript = (lang: Lang): string => `
     const box = h("div"); main.append(box);
     const ids = i.contents.map((c) => c.uuid);
     async function load() {
-      const r = await ask("read", { ids: ids.splice(0, 20) }); if (my !== ticket) return;
-      ids.unshift(...r.rest); for (const p of r.parts) box.append(entry(p));
-      if (ids.length) { const b = act("btn", tt("more", ids.length), () => { b.remove(); void load(); }); box.append(b); }
+      const batch = ids.slice(0, 20);
+      const r = await ask("read", { ids: batch }); if (my !== ticket) return;
+      ids.splice(0, batch.length, ...r.rest); for (const p of r.parts) box.append(entry(p)); // drop ids only after the answer
+      if (ids.length) { const b = reader("btn", tt("more", ids.length), async () => { await load(); b.remove(); }); box.append(b); }
     }
     if (ids.length) await load();
     if (my !== ticket) return;

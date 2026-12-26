@@ -10,6 +10,8 @@ import { readClientKey } from "../shared/clientKey.js";
 import { Response } from "../shared/protocol.js";
 import { Hub, HubLimits } from "./server.js";
 import { SecureDeps } from "./secure.js";
+import type { LockState, LockStore } from "./lockStore.js";
+import type { HelloVerifier } from "./hello.js";
 import type { LangSetting } from "../shared/i18n.js";
 import { newJoinToken } from "../shared/connCrypto.js";
 import { encodeInvite, type InvitePayload } from "../shared/invite.js";
@@ -24,6 +26,13 @@ export const TEST_SECURE_DEPS: SecureDeps = {
   findForeign: async () => ({ count: 0, samples: [] }),
   restrictAcl: async () => ({ ok: true }),
 };
+
+/** 메모리 잠금 저장소(기본 꺼짐). 시험은 실제 HKLM을 읽지도 쓰지도 않는다. */
+export class MemoryLockStore implements LockStore {
+  state: LockState = { method: null, events: [] };
+  read(): LockState { return { ...this.state, events: [...this.state.events] }; }
+  addEvent(name: string): void { this.state.events.push(name); }
+}
 
 const tempDirs: string[] = [];
 
@@ -56,11 +65,13 @@ export function seedLanguage(dataDir: string, language: LangSetting): void {
 }
 
 /** language 기본값 "ko": 기존 테스트의 한국어 문구 단정을 유지한다. 영어·N/A 경로는 명시해서 시험한다. */
-export async function startTestHub(opts: { dataDir?: string; http?: boolean; limits?: Partial<HubLimits>; language?: LangSetting; connBackoffMs?: number[]; storageApiBase?: string; supabaseInsecureForTest?: boolean; space1BackendForTest?: (repo: string) => import("./connection/storage/backend.js").StorageBackend; idleShutdownMs?: number } = {}): Promise<{ hub: Hub; port: number; dataDir: string }> {
+export async function startTestHub(opts: { dataDir?: string; http?: boolean; limits?: Partial<HubLimits>; language?: LangSetting; connBackoffMs?: number[]; storageApiBase?: string; supabaseInsecureForTest?: boolean; space1BackendForTest?: (repo: string) => import("./connection/storage/backend.js").StorageBackend; idleShutdownMs?: number; lockStore?: LockStore; helloVerifier?: HelloVerifier } = {}): Promise<{ hub: Hub; port: number; dataDir: string }> {
   const dataDir = opts.dataDir ?? tempDir("uplink-t-");
   seedLanguage(dataDir, opts.language ?? "ko");
   const hub = new Hub({
     tcpPort: 0, httpPort: 0, dataDir, idleShutdownMs: opts.idleShutdownMs ?? 0,
+    lockStore: opts.lockStore ?? new MemoryLockStore(),
+    ...(opts.helloVerifier ? { helloVerifier: opts.helloVerifier } : {}),
     ...(opts.limits ? { limits: opts.limits } : {}),
     ...(opts.connBackoffMs ? { connBackoffMs: opts.connBackoffMs } : {}),
     ...(opts.storageApiBase ? { storageApiBase: opts.storageApiBase } : {}),

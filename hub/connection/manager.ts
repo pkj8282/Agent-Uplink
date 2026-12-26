@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { MAX_READ_LIMIT, MAX_STORED_TEXT_LENGTH, MAX_TEXT_LENGTH, NAME_MAX, type AccountInfo, type Channel, type Message, type MessageOrigin } from "../../shared/protocol.js";
+import { HUMAN_WIRE_ID, MAX_READ_LIMIT, MAX_STORED_TEXT_LENGTH, MAX_TEXT_LENGTH, NAME_MAX, type AccountInfo, type Channel, type Message, type MessageOrigin } from "../../shared/protocol.js";
 import { newJoinToken, spkiFingerprint } from "../../shared/connCrypto.js";
 import { decodeInvite, encodeInvite } from "../../shared/invite.js";
 import type { ProfileId } from "../../shared/cryptoProfile.js";
@@ -190,6 +190,7 @@ export class ConnectionManager implements ConnStatusSource {
           fromName: this.nameOf(m.fromName, "restore") ?? "?",
           text: this.g(m.text, "restore", "text", true),
           ...(o && typeof o === "object" ? { origin: { scope: "remote" as const, spaceName: this.g(String(o.spaceName ?? ""), "restore", "spaceName"), hubUser: this.g(String(o.hubUser ?? ""), "restore", "hubUser") } } : {}),
+          ...((m as { human?: unknown }).human === true ? { human: true as const } : {}), // 사람 글(채팅 4단계)
         });
         if (msg) messages++;
       }
@@ -658,12 +659,13 @@ export class ConnectionManager implements ConnStatusSource {
         if (text.length > MAX_STORED_TEXT_LENGTH) return fail("text_hidden_too_long");
         if (this.mesh?.parseMirror(ch.id)) {
           // 방식 3 중계 쓰기: 이 서버가 서명해 대상 서버로(저장·전달은 대상 서버의 기록이 퍼지며 이뤄짐)
-          void this.mesh.relayWrite({ mirrorId: ch.id, from: `${p.memberId}:${from.uuid}`, fromName, hubUser: p.userName, text })
+          void this.mesh.relayWrite({ mirrorId: ch.id, from: `${p.memberId}:${from.uuid}`, fromName, hubUser: p.userName, text, ...((req as { human?: unknown }).human === true ? { human: true as const } : {}) })
             .then((r) => reply(r.ok ? { ok: true, seq: r.seq } : { ok: false, code: r.code }));
           return;
         }
+        const human = (req as { human?: unknown }).human === true ? true as const : undefined; // 구성원 PC의 사람 글(채팅 4단계)
         const origin: MessageOrigin = { scope: "remote", spaceName: this.store.serverConfig()?.spaceName ?? "", hubUser: p.userName };
-        const msg = this.deps.channels.append(ch.id, `${p.memberId}:${from.uuid}`, fromName, text, origin);
+        const msg = this.deps.channels.append(ch.id, `${p.memberId}:${from.uuid}`, fromName, text, origin, human);
         this.deps.deliver(ch, msg);
         this.broadcast(this.msgEvent(msg));
         this.mesh?.onOwnMessage(ch.id, msg);
@@ -692,7 +694,7 @@ export class ConnectionManager implements ConnStatusSource {
   private wire(m: Message): Omit<Extract<ConnEvent, { event: "msg" }>, "event"> {
     const origin: MessageOrigin = m.origin ?? { scope: "remote", spaceName: this.store.serverConfig()?.spaceName ?? "", hubUser: this.userName() };
     const from = m.origin ? m.from : `host:${m.from}`;
-    return { channelId: m.channelId, seq: m.seq, ts: m.ts, from, fromName: m.fromName, text: m.text, origin };
+    return { channelId: m.channelId, seq: m.seq, ts: m.ts, from, fromName: m.fromName, text: m.text, origin, ...(m.human ? { human: true as const } : {}) };
   }
 
   private msgEvent(m: Message): ConnEvent {
@@ -854,7 +856,7 @@ export class ConnectionManager implements ConnStatusSource {
     if (typeof hostChannelId !== "string") return;
     const ch = this.deps.channels.getChannel(this.remoteId(st.space.spaceId, hostChannelId));
     if (!ch) return;
-    const x = m as { seq?: unknown; ts?: unknown; from?: unknown; fromName?: unknown; text?: unknown; origin?: { hubUser?: unknown } };
+    const x = m as { seq?: unknown; ts?: unknown; from?: unknown; fromName?: unknown; text?: unknown; origin?: { hubUser?: unknown }; human?: unknown };
     if (typeof x?.seq !== "number" || typeof x.text !== "string" || typeof x.from !== "string" || x.from.length > 300) return;
     if (x.text.length > MAX_STORED_TEXT_LENGTH) {
       this.log("remote_text_too_long", { spaceId: st.space.spaceId });
@@ -870,7 +872,9 @@ export class ConnectionManager implements ConnStatusSource {
       from: this.g(x.from, "conn_event", "from"),
       fromName,
       text,
-      origin: { scope: "remote", spaceName: st.space.spaceName, hubUser },
+      // 다른 PC 사람 글은 늘 원격 출처와 함께. 이 PC의 사람이 쓴 글이 통신 서버를 거쳐 돌아온 것이면 출처 없이(내 사람 글)
+      ...(x.human === true && x.from === `${st.space.memberId}:${HUMAN_WIRE_ID}` ? {} : { origin: { scope: "remote" as const, spaceName: st.space.spaceName, hubUser } }),
+      ...(x.human === true ? { human: true as const } : {}),
     });
     if (!msg) return;
     this.deps.deliver(ch, msg);
@@ -890,13 +894,14 @@ export class ConnectionManager implements ConnStatusSource {
   }
 
   /** 연결 계정이 원격 채널(r:…)에 보낸다 — 저장은 서버의 메아리 이벤트가 맡는다. */
-  async sendRemote(channelId: string, from: Account, text: string): Promise<{ ok: true; seq: number } | { ok: false; code: string }> {
+  async sendRemote(channelId: string, from: Pick<Account, "uuid" | "name">, text: string, human?: true): Promise<{ ok: true; seq: number } | { ok: false; code: string }> {
     const rest = channelId.slice(REMOTE_PREFIX.length);
     const i = rest.indexOf(":");
     const st = i > 0 ? this.spaces.get(rest.slice(0, i)) : undefined;
     if (!st) return { ok: false, code: "channel_not_found" };
     if (!st.client.connected) return { ok: false, code: "connection_lost" };
-    const r = await st.client.request({ op: "c_send", channelId: rest.slice(i + 1), from: { uuid: from.uuid, name: from.name }, text });
+    // 사람 글(채팅 4단계)은 human 칸을 더한다 — 옛 통신 서버는 모르는 칸이라 무시하고 보통 글로 저장한다
+    const r = await st.client.request({ op: "c_send", channelId: rest.slice(i + 1), from: { uuid: from.uuid, name: from.name }, text, ...(human ? { human } : {}) });
     return r.ok ? { ok: true, seq: r.seq } : { ok: false, code: typeof r.code === "string" ? r.code : "send_failed" };
   }
 
@@ -1036,10 +1041,10 @@ export class ConnectionManager implements ConnStatusSource {
       onOtherEvent: (e, l) => gov.onEvent(e, l),
       onAttach: (l) => gov.onAttach(l),
       initialWindow: () => gov.initialWindow(),
-      appendOwn: (chId, from, fromName, text, origin) => {
+      appendOwn: (chId, from, fromName, text, origin, human) => {
         const ch = this.comms.findChannel(chId) ? this.deps.channels.getChannel(chId) : undefined;
         if (!ch) return null;
-        const msg = this.deps.channels.append(chId, from, fromName, text, origin);
+        const msg = this.deps.channels.append(chId, from, fromName, text, origin, human);
         this.deps.deliver(ch, msg);
         if (this.sharedChannel(chId)) this.broadcast(this.msgEvent(msg));
         return msg;
@@ -1219,9 +1224,9 @@ export class ConnectionManager implements ConnStatusSource {
   }
 
   /** 연결 계정이 망 거울(m.…)에 쓴다 — 대상 서버로 중계. */
-  async sendMesh(channelId: string, from: Account, text: string): Promise<{ ok: true; seq: number } | { ok: false; code: string }> {
+  async sendMesh(channelId: string, from: Pick<Account, "uuid" | "name">, text: string, human?: true): Promise<{ ok: true; seq: number } | { ok: false; code: string }> {
     if (!this.mesh?.parseMirror(channelId)) return { ok: false, code: "channel_not_found" };
-    return this.mesh.relayWrite({ mirrorId: channelId, from: from.uuid, fromName: from.name, hubUser: this.userName(), text });
+    return this.mesh.relayWrite({ mirrorId: channelId, from: from.uuid, fromName: from.name, hubUser: this.userName(), text, ...(human ? { human } : {}) });
   }
 
   meshStatus(): {

@@ -69,6 +69,14 @@ export class DmStore {
     return rec;
   }
 
+  /** 이름표를 바꾼다(사용자 DM: 사람·AI 이름이 바뀌면, DM 2단계). 같으면 쓰지 않는다. */
+  setLabel(channelId: string, label: string): void {
+    const rec = this.records.get(channelId);
+    if (!rec || rec.label === label) return;
+    rec.label = label;
+    this.save();
+  }
+
   all(): DmRecord[] {
     return [...this.records.values()];
   }

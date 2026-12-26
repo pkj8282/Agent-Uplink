@@ -63,3 +63,17 @@ test("기록 본문 검사: 미래 5분 넘는 시각·큰 글·틀린 번호는
   assert.equal(validRecordBody({ ...body(1, ""), via: Array(20).fill("s") }, now), false);
   assert.equal(validRecordBody({ ...body(1, ""), from: 5 } as unknown as RecordBody, now), false);
 });
+
+test("human_field_compat(채팅 4단계): 사람 표시 칸이 더해진 기록도 옛 형식 검사를 통과하고, 서명·해시가 그 칸까지 덮는다", async () => {
+  const { generateSigningKeys } = await import("./connCrypto.js");
+  const { signMesh, openMesh, validRecordBody, recordHash } = await import("./meshRecord.js");
+  const keys = generateSigningKeys();
+  const base = { origin: "o", ch: "c", n: 1, prev: "", seq: 1, ts: Date.now(), from: "f", fromName: "n", hubUser: "h", via: [], text: "t" };
+  const s = signMesh("rec", { ...base, human: true }, keys);
+  const opened = openMesh<any>("rec", s)!;
+  assert.equal(opened.human, true);
+  assert.equal(validRecordBody(opened, Date.now()), true, "옛 검사는 모르는 칸을 막지 않는다");
+  assert.notEqual(recordHash(opened), recordHash({ ...base } as any), "사람 표시를 떼면 해시가 달라진다(몰래 떼거나 붙일 수 없음)");
+  const forged = JSON.parse(JSON.stringify(s)); delete forged.body.human;
+  assert.equal(openMesh("rec", forged), null, "서명된 기록에서 칸을 빼면 서명이 깨진다");
+});

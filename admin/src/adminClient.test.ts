@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
+import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { startTestHub, TestClient as Raw, tempDir } from "../../hub/testing.js";
@@ -602,3 +603,200 @@ test("snapshot_passes_memberships: 관리 앱 클라이언트가 참가자 리�
   } finally { t.hub.stop(); }
 });
 
+
+/** admin_wiki를 모르는 Hub 흉내: 진짜 시험 Hub 앞에서 그 op 이름만 바꿔 넘긴다. 뷰어(HTTP)는 진짜 Hub 것. */
+async function oldHubProxy(hubPort: number, ticket?: string | null) {
+  const socks = new Set<net.Socket>();
+  const server = net.createServer((down) => {
+    const up = net.connect(hubPort, "127.0.0.1");
+    socks.add(down); socks.add(up);
+    const dec = new FrameDecoder();
+    down.on("data", (d) => dec.push(d, (m: any) => {
+      if (ticket === null && m.op === "viewer_ticket") return down.destroy(); // 티켓을 받다가 끊기는 경우
+      up.write(encodeFrame(m.op === "admin_wiki" ? { ...m, op: "admin_wiki_unknown" } : m));
+    }));
+    const back = new FrameDecoder();
+    if (typeof ticket !== "string") up.pipe(down);
+    else up.on("data", (d) => back.push(d, (m: any) => down.write(encodeFrame(typeof m.url === "string" ? { ...m, url: ticket } : m))));
+    down.on("error", () => up.destroy()); up.on("error", () => down.destroy()); down.on("close", () => up.destroy());
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const drop = () => { for (const s of socks) s.destroy(); socks.clear(); };
+  return { port: (server.address() as net.AddressInfo).port, drop, close: () => { drop(); server.close(); } };
+}
+
+test("wiki: admin_wiki가 없는 Hub에서는 브라우저 뷰어의 읽기로 같은 답을 준다(세션은 하나만)", async () => {
+  const { hub, port, client, dataDir } = await startHub();
+  const proxy = await oldHubProxy(port);
+  const old = new AdminClient({ port: proxy.port, keyPath: path.join(dataDir, "admin.key"), clientKeyPath: path.join(dataDir, "client.key"), timeoutMs: 2000 });
+  const a = new Raw(port); await a.ready(); await a.req("login", { uuid: "u1", name: "A" });
+  try {
+    await client.setConfig({ wiki: true });
+    const space = (await a.req("wiki_space", { title: "지식집", summary: "", axes: [{ name: "분야", values: ["UI"] }], promiseTitle: "약속", promiseBody: "적는 법" }) as any).wiki.uuid;
+    await a.req("wiki_add", { space, at: ["UI"], title: "버튼", body: "안 눌림", itemTitle: "UI", itemSummary: "" });
+    let tickets = 0;
+    const issue = old.viewerTicket.bind(old);
+    old.viewerTicket = (p) => { tickets++; return issue(p); };
+    const [home, view] = await Promise.all([old.wiki("explore", {}), old.wiki("explore", { uuid: space })]);
+    assert.deepEqual(home, await client.wiki("explore", {}));
+    assert.deepEqual(view, await client.wiki("explore", { uuid: space }));
+    assert.deepEqual(await old.wiki("search", { query: "버튼" }), await client.wiki("search", { query: "버튼" }));
+    assert.equal(tickets, 1);
+    const missing = await toResult(() => old.wiki("explore", { uuid: "없음" }));
+    assert.equal(missing.ok, false);
+    if (!missing.ok) assert.equal(missing.code, "wiki_not_found");
+    // Hub가 세션을 잊으면(다시 켜짐 등) 새 티켓으로 한 번 다시 한다
+    (hub as any).viewerAuth.sessions.clear();
+    assert.deepEqual(await old.wiki("explore", {}), home);
+    assert.equal(tickets, 2);
+    // 인증한 Hub 연결이 끊기면 옛 주소·세션은 버린다(그 포트를 다른 프로세스가 잡았을 수 있다)
+    proxy.drop();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(await old.wiki("explore", {}), home);
+    assert.equal(tickets, 3);
+    // 뷰어에도 Wiki가 없으면(꺼짐·더 옛 Hub) 구버전 안내 그대로
+    await client.setConfig({ wiki: false });
+    const off = await toResult(() => old.wiki("explore", {}));
+    assert.equal(off.ok, false);
+    if (!off.ok) assert.equal(off.code, "old_hub_no_op");
+  } finally { a.close(); proxy.close(); hub.stop(); }
+});
+
+/** admin_wiki가 없는 Hub 앞에 선 관리 앱. ticket을 주면 Hub가 그 주소를 뷰어 티켓으로 준 것처럼 바꾼다. */
+async function viaViewer(ticket?: string | null) {
+  const t = await startHub();
+  const proxy = await oldHubProxy(t.port, ticket);
+  const old = new AdminClient({ port: proxy.port, keyPath: path.join(t.dataDir, "admin.key"), clientKeyPath: path.join(t.dataDir, "client.key"), timeoutMs: 1000 });
+  await t.client.setConfig({ wiki: true });
+  return { ...t, old, close: () => { proxy.close(); t.hub.stop(); } };
+}
+
+/** 가짜 뷰어(HTTP). 받은 경로를 hits에 남긴다. */
+async function fakeViewer(onRequest: (path: string, res: http.ServerResponse) => void) {
+  const hits: string[] = [];
+  const server = http.createServer((req, res) => { const p = new URL(req.url!, "http://x").pathname; hits.push(p); onRequest(p, res); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as net.AddressInfo).port;
+  return { port, hits, ticket: `http://127.0.0.1:${port}/#t=${"a".repeat(64)}`, close: () => { server.closeAllConnections(); server.close(); } };
+}
+
+const session = (res: http.ServerResponse) => res.end(JSON.stringify({ session: "s1" }));
+
+test("wiki 우회 읽기: Hub가 알려 준 실패 이유(viewer_unavailable)를 그대로 전한다", async () => {
+  const { hub, port, dataDir } = await startTestHub({ http: false });
+  const keys = { keyPath: path.join(dataDir, "admin.key"), clientKeyPath: path.join(dataDir, "client.key"), timeoutMs: 2000 };
+  fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({ language: "ko", wiki: true }));
+  const proxy = await oldHubProxy(port);
+  try {
+    const old = new AdminClient({ port: proxy.port, ...keys });
+    const direct = await toResult(() => old.viewerTicket());
+    const viaRead = await toResult(() => old.wiki("explore", {}));
+    assert.equal(viaRead.ok, false);
+    assert.deepEqual(viaRead, direct);
+    if (!viaRead.ok) assert.equal(viaRead.code, "viewer_unavailable");
+  } finally { proxy.close(); hub.stop(); }
+});
+
+test("wiki 우회 읽기: 그 사이에 Hub가 꺼졌으면 Hub 미실행으로 알린다", async () => {
+  const t = await viaViewer();
+  try {
+    t.old.hold = async () => { throw new HubNotRunningError("ko"); };
+    const r = await toResult(() => t.old.wiki("explore", {}));
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.hubDown, true);
+  } finally { t.close(); }
+});
+
+const unreadable: [string, (res: http.ServerResponse) => void][] = [
+  ["답이 도중에 끊김", (res) => { res.writeHead(200, { "content-length": "100" }); res.write("{\"sp"); setTimeout(() => res.destroy(), 20); }],
+  ["답이 멈춰 시간 초과", (res) => { res.writeHead(200); res.write("{"); }],
+  ["JSON이 아닌 503", (res) => { res.writeHead(503); res.end("Hub not ready"); }],
+  ["본문 없는 431", (res) => { res.writeHead(431); res.end(); }],
+  ["연결이 끊김", (res) => { res.destroy(); }],
+];
+for (const [name, answer] of unreadable) {
+  test(`wiki 우회 읽기: ${name} → 읽기에 맞는 안내(영어 내부 오류 아님), 한 번 더 해 본다`, async () => {
+    const viewer = await fakeViewer((p, res) => (p === "/session" ? session(res) : answer(res)));
+    const t = await viaViewer(viewer.ticket);
+    try {
+      const r = await toResult(() => t.old.wiki("explore", {}));
+      assert.deepEqual(r, { ok: false, error: "Hub에서 답을 받지 못했습니다. 새로고침해 주세요.", hubDown: false });
+      assert.equal(viewer.hits.filter((p) => p === "/wiki").length, 2);
+    } finally { t.close(); viewer.close(); }
+  });
+}
+
+test("wiki 우회 읽기: 세션 답을 못 읽어도 같은 안내", async () => {
+  const viewer = await fakeViewer((_p, res) => res.end("<html>"));
+  const t = await viaViewer(viewer.ticket);
+  try {
+    const r = await toResult(() => t.old.wiki("explore", {}));
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.error, /답을 받지 못했습니다/);
+  } finally { t.close(); viewer.close(); }
+});
+
+test("wiki 우회 읽기: 티켓을 받다가 끊겨도 '적용됐는지 확인'이 아니라 읽기 안내", async () => {
+  const t = await viaViewer(null);
+  try {
+    const r = await toResult(() => t.old.wiki("explore", {}));
+    assert.deepEqual(r, { ok: false, error: "Hub에서 답을 받지 못했습니다. 새로고침해 주세요.", hubDown: false });
+  } finally { t.close(); }
+});
+
+for (const at of ["/session", "/wiki"]) {
+  test(`wiki 우회 읽기: ${at}의 넘겨 보내기(redirect)는 따라가지 않는다`, async () => {
+    const elsewhere = await fakeViewer((_p, res) => res.end(JSON.stringify({ session: "s1", spaces: [], problems: 0 })));
+    const viewer = await fakeViewer((p, res) => {
+      if (p !== at) return session(res);
+      res.writeHead(302, { location: `http://127.0.0.1:${elsewhere.port}/elsewhere` });
+      res.end();
+    });
+    const t = await viaViewer(viewer.ticket);
+    try {
+      assert.equal((await toResult(() => t.old.wiki("explore", {}))).ok, false);
+      assert.deepEqual(elsewhere.hits, []);
+    } finally { t.close(); viewer.close(); elsewhere.close(); }
+  });
+}
+
+test("wiki 우회 읽기: 티켓 주소가 정한 형식(127.0.0.1)이 아니면 접속하지 않는다", async () => {
+  const viewer = await fakeViewer((_p, res) => res.end(JSON.stringify({ session: "s1", spaces: [], problems: 0 })));
+  const t = await viaViewer(viewer.ticket.replace("127.0.0.1", "localhost"));
+  try {
+    const r = await toResult(() => t.old.wiki("explore", {}));
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.code, "old_hub_no_op");
+    assert.deepEqual(viewer.hits, []);
+  } finally { t.close(); viewer.close(); }
+});
+
+test("읽기(wiki·read·snapshot)가 도중에 끊기거나 답이 없으면 '적용됐는지 확인'이 아니라 읽기 안내", async () => {
+  for (const answer of [(s: net.Socket) => s.destroy(), () => {}]) {
+    const f = await fakeServer((req, s) => { if (!answerHandshake(req, s)) answer(s); });
+    const c = new AdminClient({ port: f.port, keyPath: keyFile(), timeoutMs: 300 });
+    for (const read of [() => c.wiki("explore", {}), () => c.read({ channelId: "c" }), () => c.snapshot(), () => c.connStatus()]) {
+      await assert.rejects(read(), (e: Error) => e.message === "Hub에서 답을 받지 못했습니다. 새로고침해 주세요.");
+    }
+    f.close();
+  }
+});
+
+for (const [name, answer] of [
+  ["/session을 거절", (p: string, res: http.ServerResponse) => { res.writeHead(401); res.end(); }],
+  ["읽기가 401 두 번", (p: string, res: http.ServerResponse) => { if (p === "/session") return session(res); res.writeHead(401); res.end(); }],
+] as const) {
+  test(`wiki 우회 읽기: 뷰어가 ${name}하면 '구버전 Hub'가 아니라 뷰어 안내`, async () => {
+    const viewer = await fakeViewer(answer);
+    const t = await viaViewer(viewer.ticket);
+    try {
+      const r = await toResult(() => t.old.wiki("explore", {}));
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.code, "viewer_refused");
+        assert.match(r.error, /뷰어/);
+        assert.doesNotMatch(r.error, /구버전/);
+      }
+    } finally { t.close(); viewer.close(); }
+  });
+}

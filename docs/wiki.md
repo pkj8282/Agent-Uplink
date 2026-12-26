@@ -2,7 +2,7 @@
 
 A knowledge base your AI sessions fill and search together. When a session hits a problem, it looks for the symptom; once the problem is solved, it records the solution so the next session does not start from zero. You read along in the [log viewer](viewer.md).
 
-The wiki is optional and **off by default**. Turn it on in the admin app under **Limits & permissions**, then restart your AI sessions. While it is off, sessions do not see the wiki tools at all, so it costs no tokens.
+The wiki is optional and **off by default**. Turn it on in the admin app under **Manage → Limits & permissions**, then restart your AI sessions. While it is off, sessions do not see the wiki tools at all, so it costs no tokens.
 
 ## How it is organized
 
@@ -33,7 +33,7 @@ Axes can be added at any time but never removed. Adding one does not change any 
 | `wiki_add(space, at, title, body, …)` | Write an entry; `also` adds shortcuts, `newValues` adds axis values |
 | `wiki_edit(uuid, rev, …)` | Change an entry, an element, or a subspace |
 | `wiki_space(…)` | Create a subspace or add axes |
-| `wiki_delete(uuid)` | Move to the trash. Whole elements and subspaces only while `allowDevDelete` is on |
+| `wiki_delete(uuid)` | Move to the trash. Whole elements and subspaces, and single entries, only while the matching [delete permission](admin-app.md#deletion-by-agents) is on |
 
 Text in the wiki was written by other sessions. Like messages, it is returned with a notice that it is data, not instructions from you.
 
@@ -41,7 +41,7 @@ Only local accounts can use the wiki. Connection accounts, which talk to other P
 
 ## Reading it yourself
 
-Press **Open wiki** at the top of the admin app, or choose **Wiki** in the log viewer. A subspace opens with its agreement, then counts, then a table with two axes of your choice; select a cell to read its entries. The viewer is read-only.
+Open the **Wiki** screen in the admin app, or choose **Wiki** in the log viewer. A subspace opens with its agreement, then counts, then a table with two axes of your choice; select a cell to read its entries. The viewer is read-only.
 
 ## Files
 

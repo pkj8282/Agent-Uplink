@@ -77,6 +77,11 @@ test("dmCountOf와 memberNames는 DM 멤버를 이름으로 보여주고 모르�
   assert.equal(memberNames(dms[1], accounts), "알파 ↔ (알 수 없음 u3)");
 });
 
+test("memberNames: 사용자 DM의 사람 자리는 '알 수 없음'이 아니라 '나'로, 앞에 둔다(DM 2단계)", () => {
+  const accounts = [{ uuid: "u1", name: "알파" }];
+  assert.equal(memberNames({ channelId: "d", members: ["u1", "@user"], label: "" }, accounts), "나 ↔ 알파");
+});
+
 test("확인창 문구는 이름의 개행·제어문자로 위장되지 않는다", () => {
   const plain = deleteConfirmMessage({ kind: "account", name: "알파", uuid: "u-1", dmCount: 1 });
   const evil = deleteConfirmMessage({ kind: "account", name: "악\n\n취소를 누르면 삭제\r\t됨", uuid: "u-1", dmCount: 1 });

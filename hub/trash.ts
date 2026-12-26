@@ -6,10 +6,15 @@ import { randomBytes } from "node:crypto";
 import { renameWithRetry, writeFileAtomic } from "./fsutil.js";
 import { TrashItemInfo } from "../shared/protocol.js";
 import { isSafeAccountId, isUuid } from "./ids.js";
+import { isHumanId } from "./human.js";
+
+/** DM 참가자 자리: 계정 id 또는 사람(사용자 DM, 채팅 DM 1단계). */
+const isDmHuman = (u: unknown): boolean => typeof u === "string" && isHumanId(u);
+const isDmMember = (u: unknown): boolean => isSafeAccountId(u) || isDmHuman(u);
 import { escapeControls } from "../shared/controlChars.js";
 import { parseReadRecord, type ReadRecord } from "./readState.js";
 
-export type TrashKind = "channel" | "server" | "account" | "orphan" | "dm" | "wiki";
+export type TrashKind = "channel" | "server" | "account" | "orphan" | "dm" | "wiki" | "message";
 export type TrashState = "deleting" | "done" | "restoring";
 
 export interface TrashMeta {
@@ -19,6 +24,8 @@ export interface TrashMeta {
   state: TrashState;
   deletedAt: number;
   deletedBy: "admin" | "mcp" | "recovery";
+  /** AI가 지웠으면 어느 계정이(item 12). 사람·옛 항목은 없음. */
+  deletedByAccount?: { uuid: string; name: string };
   name: string;
   serverId?: string;
   serverName?: string;
@@ -30,6 +37,8 @@ export interface TrashMeta {
   dm?: { channelId: string; members: [string, string]; label: string };
   /** kind=wiki: 지운 글·요소·아공간의 UUID(v3.3). 내용은 wiki.json. nodes = 같이 지워진 요소·아공간(옛 글 기록 정리용). */
   wiki?: { uuid: string; nodes: string[]; /** 글 하나일 때: 있던 요소·아공간. */ owner?: string };
+  /** kind=message: 지운 사람 글 하나(채팅 3단계). 내용은 message.json. serverName = 채널 표시 이름. */
+  message?: { channelId: string; seq: number };
   plan?: { serverName?: string; channelNames?: Record<string, string> };
   files: string[];
   /** channel·server만: 통신 서버·채널(Connection Communications)에서 지운 항목(v3.0). */
@@ -42,9 +51,9 @@ export interface TrashMeta {
 
 export type TrashItem = TrashItemInfo;
 
-const ID_RE = /^\d{13}-(channel|server|account|orphan|dm|wiki)-[0-9a-f]{8}$/;
+const ID_RE = /^\d{13}-(channel|server|account|orphan|dm|wiki|message)-[0-9a-f]{8}$/;
 const UUID_LOG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/;
-const KINDS = new Set(["channel", "server", "account", "orphan", "dm", "wiki"]);
+const KINDS = new Set(["channel", "server", "account", "orphan", "dm", "wiki", "message"]);
 const STATES = new Set(["deleting", "done", "restoring"]);
 
 export function isTrashId(s: unknown): s is string {
@@ -52,7 +61,7 @@ export function isTrashId(s: unknown): s is string {
 }
 
 export function isTrashFileName(s: unknown): s is string {
-  return typeof s === "string" && (s === "account.json" || s === "wiki.json" || UUID_LOG_RE.test(s));
+  return typeof s === "string" && (s === "account.json" || s === "wiki.json" || s === "message.json" || UUID_LOG_RE.test(s));
 }
 
 export function isUuidLogName(s: string): boolean {
@@ -82,13 +91,16 @@ function validShape(m: TrashMeta): boolean {
         && m.channels.every((c) => c && isUuid(c.id) && isStr(c.name));
     case "account":
       return !!m.account && isSafeAccountId(m.account.uuid) && Array.isArray(m.dms)
-        && m.dms.every((x) => x && isUuid(x.channelId) && isSafeAccountId(x.peer) && isStr(x.label));
+        && m.dms.every((x) => x && isUuid(x.channelId) && isDmMember(x.peer) && isStr(x.label));
     case "dm":
       return !!m.dm && isUuid(m.dm.channelId) && isStr(m.dm.label) && Array.isArray(m.dm.members)
-        && m.dm.members.length === 2 && m.dm.members.every(isSafeAccountId) && m.dm.members[0] !== m.dm.members[1];
+        && m.dm.members.length === 2 && m.dm.members.every(isDmMember) && m.dm.members[0] !== m.dm.members[1] && !m.dm.members.every(isDmHuman);
     case "wiki":
       return !!m.wiki && isUuid(m.wiki.uuid) && Array.isArray(m.wiki.nodes) && m.wiki.nodes.every(isUuid)
         && (m.wiki.owner === undefined || isUuid(m.wiki.owner));
+    case "message":
+      return !!m.message && (m.message.channelId === "lobby" || isUuid(m.message.channelId)) && Number.isSafeInteger(m.message.seq) && m.message.seq > 0
+        && (m.serverName === undefined || isStr(m.serverName));
     case "orphan": {
       const [sub, file, extra] = m.name.split("/");
       return (sub === "servers" || sub === "dm") && isStr(file) && UUID_LOG_RE.test(file) && extra === undefined;
@@ -136,6 +148,9 @@ export class TrashStore {
   }
 
   /** 새 항목 폴더 + meta(state:"deleting")를 만든다. */
+  /** 휴지통에 새 항목이 생길 때(AI가 지운 때를 세려고, item 12). */
+  onCreate: ((meta: TrashMeta) => void) | null = null;
+
   create(kind: TrashKind, fields: CreateFields, now: number = Date.now()): TrashMeta {
     let id = "";
     for (;;) {
@@ -149,6 +164,7 @@ export class TrashStore {
     }
     const meta: TrashMeta = { v: 1, id, kind, state: "deleting", deletedAt: now, files: [], ...fields };
     this.writeMeta(meta);
+    this.onCreate?.(meta);
     return meta;
   }
 
@@ -273,6 +289,7 @@ export class TrashStore {
         restorable: intact && m.kind !== "orphan" && m.state === "done",
       };
       if (m.serverName !== undefined) item.serverName = m.serverName;
+      if (m.deletedByAccount && typeof m.deletedByAccount.name === "string") item.deletedByName = m.deletedByAccount.name;
       if (m.kind === "account" && m.accountRestored) item.dmLeftover = m.dms?.length ?? 0;
       if (m.area === "connection") item.area = "connection";
       if (m.state !== "done") item.pending = true;

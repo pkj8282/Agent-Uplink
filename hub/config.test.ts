@@ -27,8 +27,9 @@ test("기존 설정을 읽고 누락 키는 기본값으로 채운다", () => {
 
 test("saveConfig는 원자적으로 저장하고 loadConfig가 읽는다", () => {
   const dir = tmp();
-  saveConfig(dir, { maxChannelsPerServer: 7, allowDevDelete: false, inboxMaxBatch: 50, wiki: false, language: "ko" });
+  saveConfig(dir, { maxChannelsPerServer: 7, allowDevDelete: false, deletePerms: { server: false, channel: false, wikiItem: false, wikiEntry: true, message: false, dm: false, account: false }, inboxMaxBatch: 50, wiki: false, language: "ko", humanName: "Alex", wake: { allowed: true, accounts: [], servers: [] } });
   const c = loadConfig(dir);
+  assert.equal(c.humanName, "Alex");
   assert.equal(c.maxChannelsPerServer, 7);
   assert.equal(c.allowDevDelete, false);
   assert.equal(c.inboxMaxBatch, 50);
@@ -62,4 +63,12 @@ test("이상한 language 값은 N/A로 정규화", () => {
   fs.writeFileSync(path.join(d, "config.json"), JSON.stringify({ language: "<script>" }));
   assert.equal(loadConfig(d).language, "N/A");
   assert.equal(JSON.parse(fs.readFileSync(path.join(d, "config.json"), "utf8")).language, "N/A");
+});
+
+test("humanName(채팅 2단계): 옛 설정 파일에 없으면 빈 값, 글자가 아니면 빈 값", () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ maxChannelsPerServer: 3 }));
+  assert.equal(loadConfig(dir).humanName, "");
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ humanName: 42 }));
+  assert.equal(loadConfig(dir).humanName, "");
 });

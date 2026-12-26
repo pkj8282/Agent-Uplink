@@ -12,7 +12,7 @@ const ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.ts"
 
 /** 진짜 MCP 서버를 자식 프로세스로 띄워 도구를 부른다. */
 async function mcp(dataDir: string, port: number, account: string) {
-  const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", ENTRY], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, UPLINK_ACCOUNT: account, UPLINK_DATA_DIR: dataDir, UPLINK_TCP_PORT: String(port) } });
+  const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", ENTRY], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, UPLINK_WAKE: "0", UPLINK_HOOK_STATE: "0", UPLINK_ACCOUNT: account, UPLINK_DATA_DIR: dataDir, UPLINK_TCP_PORT: String(port) } });
   const wait = new Map<number, (m: any) => void>();
   let buf = "", id = 0;
   child.stdout!.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); wait.get(m.id)?.(m); } });

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'none'">
+  <title>Agent-Uplink</title>
+  <link rel="stylesheet" href="frame.css">
+</head>
+<body data-pending>
+  <div id="picker" class="picker" hidden></div>
+  <div id="frame" class="frame">
+    <aside id="side1" class="side"></aside>
+    <header id="top" class="top">
+      <button id="drawer-btn" type="button" class="icon-btn"></button>
+      <div id="tabs" class="tabs"></div>
+      <button id="new-tab" type="button" class="icon-btn"></button>
+      <span class="grow"></span>
+      <div id="split" class="segmented" role="group"></div>
+      <button id="settings-btn" type="button" class="icon-btn"></button>
+    </header>
+    <main id="main" class="main"></main>
+    <aside id="side2" class="side"></aside>
+    <footer id="bottom" class="bottom"></footer>
+    <div id="grip1" class="grip col" role="separator" tabindex="0" aria-orientation="vertical"></div>
+    <div id="grip2" class="grip col" role="separator" tabindex="0" aria-orientation="vertical"></div>
+    <div id="split1" class="grip row" role="separator" tabindex="0" aria-orientation="horizontal" hidden></div>
+    <div id="split2" class="grip row" role="separator" tabindex="0" aria-orientation="horizontal" hidden></div>
+    <div id="drawer" class="drawer" hidden></div>
+  </div>
+  <script type="module" src="frame.js"></script>
+</body>
+</html>

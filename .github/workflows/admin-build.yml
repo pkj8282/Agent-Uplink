@@ -28,12 +28,12 @@ jobs:
       - name: Install (root)
         run: npm ci
 
-      - name: Test
-        run: npm test
-
       - name: Install (admin)
         working-directory: admin
         run: npm ci
+
+      - name: Test
+        run: npm test
 
       - name: Typecheck (admin)
         working-directory: admin

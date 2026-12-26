@@ -105,10 +105,10 @@ const section = (md: string, title: string): string => {
   return end < 0 ? rest : rest.slice(0, end);
 };
 
-test("도구 표는 MCP 도구 19개와 정확히 같다", () => {
+test("도구 표는 MCP 도구 20개와 정확히 같다", () => {
   const rows = [...section(read("SKILL.md"), "Tools").matchAll(/^\| `([a-z_]+)` \|/gm)].map((m) => m[1]);
   const tools = Object.keys(toolTexts("en").tools);
-  assert.equal(tools.length, 19);
+  assert.equal(tools.length, 20);
   assert.deepEqual([...rows].sort(), [...tools].sort());
 });
 

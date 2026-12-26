@@ -2,9 +2,9 @@ import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 import { encodeFrame, FrameDecoder } from "./framing.js";
-import { newNonce, isNonce, clientProof, hubProof, proofEquals, readClientKeyFile } from "./auth.js";
+import { newNonce, isNonce, clientProof, hubProof, proofEquals, readClientKeyFile, isViewerUrl } from "./auth.js";
 import type { MeshCaseChoice, MeshCommand, RestoreInput, BackupCandidate, RestoreResult, MembershipSyncResult } from "./types.js";
-import type { AdminConfig, ConfigPatch, ConnProfile, ConnStatus, IpcResult, StorageInput, SupabaseInput, VerifyResult, Space1CreateInput, Space1JoinInput, NameConflict, RestoreReport, Snapshot } from "./types.js";
+import type { AdminConfig, ConfigPatch, ConnProfile, ConnStatus, IpcResult, StorageInput, SupabaseInput, VerifyResult, Space1CreateInput, Space1JoinInput, NameConflict, RestoreReport, Snapshot, ReadQuery, ReadResult, WikiRead, WikiReply } from "./types.js";
 import { effectiveLang, type Lang } from "./i18n.js";
 import { readLanguageFile } from "./langFile.js";
 import { adminMsg, LEGACY_UNKNOWN_OP, type AdminKey } from "./messages.js";
@@ -49,6 +49,7 @@ export interface AdminClientOptions extends AdminTarget {
 }
 
 type Reply = { ok: boolean; id: number; error?: string; [k: string]: any };
+export interface LockProof { secret?: string; code?: string; hwnd?: string }
 
 /** 연결이 응답 전에 끊김(어느 단계인지는 호출자가 메시지로 구분한다). */
 class DisconnectedError extends Error {}
@@ -56,9 +57,12 @@ class DisconnectedError extends Error {}
 /** 응답 대기 시간 초과(op 단계면 Hub에서 이미 처리됐을 수 있다). */
 class TimeoutError extends Error {}
 
+/** 인증까지 마친 뒤 op의 답을 못 받음(끊김·시간 초과). 읽기는 '적용됐는지 확인' 대신 읽기 안내를 쓴다. */
+class NoReplyError extends Error {}
+
 /** Hub가 op를 거부했다(code가 있으면 관리 앱이 문구로 바꾼다). */
 export class HubOpError extends Error {
-  constructor(message: string, readonly code?: string, readonly conflicts?: NameConflict[]) {
+  constructor(message: string, readonly code?: string, readonly conflicts?: NameConflict[], readonly retryAt?: number) {
     super(message);
     this.name = "HubOpError";
   }
@@ -71,7 +75,7 @@ export async function toResult<T>(fn: () => Promise<T>): Promise<IpcResult<T>> {
   } catch (e) {
     const base = { ok: false as const, error: (e as Error).message, hubDown: e instanceof HubNotRunningError };
     if (e instanceof HubOpError) {
-      return { ...base, ...(e.code ? { code: e.code } : {}), ...(e.conflicts ? { conflicts: e.conflicts } : {}) };
+      return { ...base, ...(e.code ? { code: e.code } : {}), ...(e.conflicts ? { conflicts: e.conflicts } : {}), ...(e.retryAt ? { retryAt: e.retryAt } : {}) };
     }
     return base;
   }
@@ -81,11 +85,17 @@ export async function toResult<T>(fn: () => Promise<T>): Promise<IpcResult<T>> {
 /** GitHub·Supabase를 여러 번 오가는 작업(백업 찾기·되살리기·검증·올리기)과 다른 PC에 붙는 작업은 기본 5초로는 모자란다. */
 const STORAGE_OPS = new Set(["admin_conn_storage_restore_scan", "admin_conn_storage_restore", "admin_conn_storage_verify", "admin_conn_storage_upload_now", "admin_conn_storage_set"]);
 const REMOTE_OPS = new Set(["admin_conn_join", "admin_conn_mesh_join", "admin_conn_s1_create", "admin_conn_s1_join"]);
+/** 사람이 Windows 확인 창에 답할 시간이 필요한 작업(Hub는 110초까지 기다린다). */
+const PROMPT_OPS = new Set(["admin_unlock", "admin_reauth", "admin_lock_enroll_check"]);
+
+/** 읽기만 하는 op: 답을 못 받아도 '적용됐는지 확인'이 아니라 읽기 안내. */
+const READ_OPS = new Set(["admin_wiki", "admin_read", "admin_snapshot", "admin_conn_status"]);
 
 /** 작업별 응답 대기 한도(ms). 기본값보다 줄이지는 않는다. */
 export function opTimeoutMs(op: string, base: number): number {
   if (STORAGE_OPS.has(op)) return Math.max(base, 180_000);
   if (REMOTE_OPS.has(op)) return Math.max(base, 60_000);
+  if (PROMPT_OPS.has(op)) return Math.max(base, 140_000);
   return base;
 }
 
@@ -98,6 +108,9 @@ export class AdminClient {
   private readonly host: string;
   private readonly connectTimeoutMs: number;
   private readonly dataDir: string;
+  /** 관리 잠금 세션. 메모리에만 두고, 해제한 연결을 열어 두는 동안만 산다. */
+  private session: string | null = null;
+  private sessionConn: Connection | null = null;
 
   constructor(opts: AdminClientOptions) {
     this.port = opts.port;
@@ -119,19 +132,23 @@ export class AdminClient {
     return new Error(adminMsg(this.lang(), key, params));
   }
 
-  async snapshot(): Promise<Snapshot> {
-    const r = await this.call("admin_snapshot", {});
+  /** withTrash=false: 휴지통 목록을 빼고 받는다(새 UI가 휴지통 화면을 안 볼 때 — 항목마다 파일을 읽는 비용을 아낀다). */
+  async snapshot(opts: { withTrash?: boolean } = {}): Promise<Snapshot> {
+    const r = await this.call("admin_snapshot", opts.withTrash === false ? { withTrash: false } : {});
     return {
       config: r.config,
       servers: r.snapshotServers ?? [],
       accounts: r.snapshotAccounts ?? [],
       dms: r.snapshotDms ?? [],
-      trash: r.trash, // 없으면 undefined(구버전 Hub) — 빈 목록과 구분한다
+      trash: r.trash, // 없으면 undefined(구버전 Hub 또는 일부러 뺌) — 빈 목록과 구분한다
+      ...(r.trashOmitted ? { trashOmitted: true as const } : {}),
       findings: r.securityFindings, // 〃(v2.1.2 이전 Hub)
       saveBlocked: r.saveBlocked, // 〃(v3.0 이전 Hub)
       memberships: r.memberships, // 〃(v3.1.1 이전 Hub)
       membershipHistory: r.membershipHistory,
       membershipAccounts: r.membershipAccounts,
+      userDmUnread: r.userDmUnread, // 〃(사용자 DM 3단계 이전 Hub)
+      aiDeletes: r.aiDeletes, // 〃(item 12 이전 Hub)
     };
   }
 
@@ -157,6 +174,108 @@ export class AdminClient {
   async deleteServer(serverId: string): Promise<void> { await this.call("admin_delete_server", { serverId }); }
   async deleteAccount(uuid: string): Promise<void> { await this.call("admin_delete_account", { uuid }); }
   async deleteDm(channelId: string): Promise<void> { await this.call("admin_delete_dm", { channelId }); }
+
+  /** 채팅 2단계: 이 PC의 사람이 쓴 글. Hub가 사람 표시를 붙인다. */
+  async send(channelId: string, text: string, urgent = false): Promise<{ seq: number }> {
+    return { seq: (await this.call("admin_send", { channelId, text, ...(urgent ? { urgent: true } : {}) })).seq as number };
+  }
+  async openDm(uuid: string): Promise<{ channelId: string }> {
+    return { channelId: (await this.call("admin_open_dm", { uuid })).channelId as string };
+  }
+  async markRead(channelId: string, seq: number): Promise<void> { await this.call("admin_mark_read", { channelId, seq }); }
+  async raise(channelId: string, seq: number): Promise<{ seq: number }> {
+    return { seq: (await this.call("admin_raise", { channelId, seq })).seq as number };
+  }
+
+  /** 채팅 3단계: 사람 글 고치기·지우기. 돌려주는 seq는 AI에게 간 알림 글의 번호. */
+  async editMessage(channelId: string, seq: number, text: string): Promise<{ seq: number }> {
+    return { seq: (await this.call("admin_edit", { channelId, seq, text })).seq as number };
+  }
+  async deleteMessage(channelId: string, seq: number): Promise<{ seq: number }> {
+    return { seq: (await this.call("admin_delete_message", { channelId, seq })).seq as number };
+  }
+
+  /** 새 UI 채팅: 대화 하나의 글(보기만). after가 있으면 그 뒤 새 글, 없으면 before 앞의 마지막 limit개. */
+  async read(o: ReadQuery): Promise<ReadResult> {
+    const r = await this.call("admin_read", { channelId: o.channelId, ...(o.before !== undefined ? { before: o.before } : {}), ...(o.after !== undefined ? { after: o.after } : {}), ...(o.limit !== undefined ? { limit: o.limit } : {}) });
+    return { messages: (r.messages ?? []) as ReadResult["messages"], more: r.more === true };
+  }
+
+  /** 새 UI의 Wiki 화면(보기만): 둘러보기·찾기·글 읽기. */
+  async wiki(read: WikiRead, args: Record<string, unknown>): Promise<WikiReply> {
+    try {
+      return (await this.call("admin_wiki", { read, args })).wiki as WikiReply;
+    } catch (e) {
+      // admin_wiki는 없지만 뷰어의 Wiki는 있는 Hub(3.3.x): 브라우저 뷰어가 읽는 길로 읽는다
+      if (!(e instanceof HubOpError) || e.code !== "old_hub_no_op") throw e;
+      return this.wikiViaViewer(read, args, e);
+    }
+  }
+
+  /** 뷰어 세션은 하나를 돌려 쓴다 — Hub가 갖는 수가 정해져 있어, 요청마다 만들면 열어 둔 브라우저 뷰어가 밀려난다. */
+  private viewerSession: Promise<{ origin: string; id: string }> | null = null;
+
+  private async openViewerSession(old: HubOpError): Promise<{ origin: string; id: string }> {
+    // 세션은 인증한 Hub 연결이 살아 있는 동안만 쓴다 — Hub가 끝난 뒤 그 포트를 잡은 다른 프로세스에 보내지 않게.
+    // 티켓보다 먼저 연다: 그 사이에 Hub가 바뀌면 이 연결이 끊겨 세션을 버린다.
+    const held = await this.hold();
+    void held.closed.then(() => { if (this.viewerHold === held) { this.viewerSession = null; this.viewerHold = null; } });
+    this.viewerHold?.close();
+    this.viewerHold = held;
+    const url = await this.viewerTicket();
+    if (!isViewerUrl(url)) throw old;
+    const u = new URL(url);
+    const res = await this.viewerGet(`${u.origin}/session?t=${u.hash.slice(3, 67)}`);
+    if (!res.ok) throw this.viewerRefused();
+    return { origin: u.origin, id: (await this.viewerBody<{ session: string }>(res)).session };
+  }
+
+  private viewerHold: { close(): void } | null = null;
+  /** 뷰어는 있는데 이 앱의 요청을 받지 않는다 — Hub가 오래된 것이 아니다. */
+  private viewerRefused(): HubOpError {
+    return new HubOpError(adminMsg(this.lang(), "viewer_refused"), "viewer_refused");
+  }
+  /** 뷰어 요청과 답 읽기. fetch의 내부 오류(영어)는 화면에 내보내지 않는다. */
+  private async viewerGet(url: string): Promise<Response> {
+    try {
+      return await fetch(url, { redirect: "error", signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch {
+      throw new NoReplyError();
+    }
+  }
+  private async viewerBody<T>(res: Response): Promise<T> {
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new NoReplyError();
+    }
+  }
+
+  private async wikiViaViewer(read: WikiRead, args: Record<string, unknown>, old: HubOpError, retry = true): Promise<WikiReply> {
+    const pending = (this.viewerSession ??= this.openViewerSession(old));
+    const drop = () => { if (this.viewerSession === pending) this.viewerSession = null; };
+    let res: Response;
+    let body: { error?: string; code?: string } = {};
+    try {
+      const s = await pending;
+      res = await this.viewerGet(`${s.origin}/wiki?${new URLSearchParams({ s: s.id, op: read, q: JSON.stringify(args) })}`);
+      if (res.status !== 401 && res.status !== 404) body = await this.viewerBody(res);
+    } catch (e) {
+      drop();
+      // Hub가 알려 준 이유(뷰어 꺼짐 등)와 'Hub 미실행'은 그대로 전한다
+      if (e instanceof HubOpError || e instanceof HubNotRunningError) throw e;
+      if (retry) return this.wikiViaViewer(read, args, old, false); // Hub가 다시 켜지며 포트가 바뀐 경우
+      throw e instanceof NoReplyError ? this.fail("read_no_reply") : e;
+    }
+    if (res.status === 401) { // Hub가 다시 켜졌거나 세션이 밀려났다
+      drop();
+      if (retry) return this.wikiViaViewer(read, args, old, false);
+      throw this.viewerRefused();
+    }
+    if (res.status === 404) throw old; // 뷰어에도 Wiki가 없다(꺼짐·더 옛 Hub)
+    if (!res.ok) throw new HubOpError(body.error ?? adminMsg(this.lang(), "op_failed", { op: "admin_wiki" }), body.code);
+    return body as unknown as WikiReply;
+  }
 
   // ───── 통신(v3.0) ─────
   async connStatus(): Promise<ConnStatus> {
@@ -249,20 +368,67 @@ export class AdminClient {
   private async call(op: string, params: object): Promise<Reply> {
     const conn = await this.open();
     try {
-      const r = await conn.request(op, { token: this.readToken(), ...params }, opTimeoutMs(op, this.timeoutMs)).catch((e: unknown) => {
-        if (e instanceof DisconnectedError) throw this.fail("op_dropped");
-        if (e instanceof TimeoutError) throw this.fail("op_timeout", { detail: e.message });
-        throw e;
-      });
-      if (!r.ok) {
-        if (r.code === "unknown_op" || (r.code === undefined && r.error === LEGACY_UNKNOWN_OP)) throw new HubOpError(adminMsg(this.lang(), "old_hub_no_op"), "old_hub_no_op"); // 문장 비교는 code 없는 구버전 Hub만
-        throw new HubOpError(r.error ?? adminMsg(this.lang(), "op_failed", { op }), r.code, r.conflicts);
-      }
-      return r;
+      return await this.exchange(conn, op, params);
     } finally {
       conn.close();
     }
   }
+
+  private async exchange(conn: Connection, op: string, params: object): Promise<Reply> {
+    const session = this.session ? { session: this.session } : {};
+    const r = await conn.request(op, { token: this.readToken(), ...session, ...params }, opTimeoutMs(op, this.timeoutMs)).catch((e: unknown) => {
+      if (READ_OPS.has(op) && (e instanceof DisconnectedError || e instanceof TimeoutError)) throw new NoReplyError(adminMsg(this.lang(), "read_no_reply"));
+      if (e instanceof DisconnectedError) throw new NoReplyError(adminMsg(this.lang(), "op_dropped"));
+      if (e instanceof TimeoutError) throw new NoReplyError(adminMsg(this.lang(), "op_timeout", { detail: e.message }));
+      throw e;
+    });
+    if (!r.ok) {
+      if (r.code === "unknown_op" || (r.code === undefined && r.error === LEGACY_UNKNOWN_OP)) throw new HubOpError(adminMsg(this.lang(), "old_hub_no_op"), "old_hub_no_op"); // 문장 비교는 code 없는 구버전 Hub만
+      throw new HubOpError(r.error ?? adminMsg(this.lang(), "op_failed", { op }), r.code, r.conflicts, r.retryAt);
+    }
+    return r;
+  }
+
+  // ───── 관리 잠금 ─────
+  async lockStatus(): Promise<{ method: "hello" | "otp" | null; broken: boolean; unlocked: boolean }> {
+    return (await this.call("admin_lock_status", {})).lock;
+  }
+
+  /** 해제. 성공하면 그 연결을 열어 둔다(끊기면 Hub가 세션을 버린다). since = 사람이 해제를 시작한 때의 lockEpoch. */
+  async unlock(proof: LockProof, since = this.epoch): Promise<void> {
+    const conn = await this.open();
+    let kept = false;
+    try {
+      const session = (await this.exchange(conn, "admin_unlock", proof)).session as string;
+      if (since !== this.epoch) throw new HubOpError(adminMsg(this.lang(), "lk_locked_abort"), "locked"); // 기다리는 사이 잠갔다
+      this.dropSession();
+      this.session = session;
+      this.sessionConn = conn;
+      kept = true;
+      void conn.closed.then(() => { if (this.sessionConn === conn) { this.session = null; this.sessionConn = null; } });
+    } finally {
+      if (!kept) conn.close();
+    }
+  }
+
+  async reauth(proof: LockProof): Promise<void> { await this.call("admin_reauth", proof); }
+  async touch(): Promise<void> { if (this.session) await this.call("admin_touch", {}); }
+  get hasSession(): boolean { return this.session !== null; }
+  private epoch = 0;
+  /** 잠글 때마다 오른다. 기다리는 동안 잠갔는지 볼 때 쓴다. */
+  get lockEpoch(): number { return this.epoch; }
+
+  /** 잠근다: 세션을 버리고 연결을 끊는다(Hub도 함께 버린다). */
+  dropSession(): void {
+    this.epoch++;
+    const conn = this.sessionConn;
+    this.session = null;
+    this.sessionConn = null;
+    conn?.close();
+  }
+
+  async lockEnroll(): Promise<string> { return (await this.call("admin_lock_enroll", {})).secret as string; }
+  async lockEnrollCheck(o: { method: "hello" | "otp" } & LockProof): Promise<void> { await this.call("admin_lock_enroll_check", o); }
 
   /** 접속 → hello 검증 → Hub 증명 확인(v3 핸드셰이크)까지. 실패하면 연결을 닫는다. */
   private async open(): Promise<Connection> {

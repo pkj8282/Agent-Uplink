@@ -13,7 +13,7 @@ export interface ConfigFormInput {
   wiki?: boolean;
 }
 
-export type ParseResult = { ok: true; patch: Required<Omit<ConfigPatch, "language" | "wiki">> & Pick<ConfigPatch, "wiki"> } | { ok: false; error: string };
+export type ParseResult = { ok: true; patch: Required<Omit<ConfigPatch, "language" | "wiki" | "humanName" | "wake" | "deletePerms">> & Pick<ConfigPatch, "wiki"> } | { ok: false; error: string };
 
 /** "Wiki 열기" 버튼이 할 일: 켜짐 = 뷰어의 Wiki 열기, 꺼짐 = 켜는 곳 보여 주기, 구버전 Hub(undefined) = 숨김. */
 export function wikiButton(wiki: boolean | undefined): "open" | "turn_on" | "hidden" {
@@ -90,7 +90,7 @@ export function displayName(s: string, max = 80): string {
   return oneLine(s, max);
 }
 
-const KIND_KEY: Record<TrashItem["kind"], AdminKey> = { channel: "kind_channel", server: "kind_server", account: "kind_account", orphan: "kind_orphan", dm: "kind_dm", wiki: "kind_wiki" };
+const KIND_KEY: Record<TrashItem["kind"], AdminKey> = { channel: "kind_channel", server: "kind_server", account: "kind_account", orphan: "kind_orphan", dm: "kind_dm", wiki: "kind_wiki", message: "kind_message" };
 
 export function trashKindLabel(kind: TrashItem["kind"]): string {
   return tr(KIND_KEY[kind]);
@@ -232,9 +232,19 @@ export function dmCountOf(uuid: string, dms: SnapshotDm[]): number {
 }
 
 /** DM 멤버를 "이름 ↔ 이름"으로. 디렉터리에 없는 uuid는 앞 8자로 표시. */
+/** 사용자 DM에서 사람 자리(Hub의 HUMAN_ID). 계정이 아니다. */
+export const HUMAN_MEMBER = "@user";
+
+/** 사람 ↔ AI DM인가(사용자 DM 2단계). 아니면 AI끼리 DM. */
+export function isUserDm(dm: SnapshotDm): boolean {
+  return dm.members.includes(HUMAN_MEMBER);
+}
+
 export function memberNames(dm: SnapshotDm, accounts: SnapshotAccount[]): string {
   const byUuid = new Map(accounts.map((a) => [a.uuid, a.name]));
-  return dm.members.map((u) => byUuid.get(u) ?? tr("unknown_member", { id: u.slice(0, 8) })).join(" ↔ ");
+  const name = (u: string) => (u === HUMAN_MEMBER ? tr("dm_me") : byUuid.get(u) ?? tr("unknown_member", { id: u.slice(0, 8) }));
+  // 사람을 앞에 둔다: "나 ↔ 구현"
+  return [...dm.members].sort((a, b) => Number(b === HUMAN_MEMBER) - Number(a === HUMAN_MEMBER)).map(name).join(" ↔ ");
 }
 
 /** 계정 행의 보조 정보. online이 없으면(구버전 Hub) 접속 표시를 생략한다. */
@@ -596,7 +606,7 @@ export function splitAccounts(accounts: SnapshotAccount[], dms: SnapshotDm[]): {
   };
 }
 
-export type MultiChannelRow = { kind: "comms" | "space1" | "mesh"; serverName: string; channelId: string; channelName: string; deletable: boolean; sharedLocal?: boolean };
+export type MultiChannelRow = { kind: "comms" | "space1" | "mesh"; serverName: string; channelId: string; channelName: string; deletable: boolean; sharedLocal?: boolean; /** 서버(통신)·공간·망 서버 id(새 UI: 내 통신 서버 지우기, 우클릭 "ID 복사"). */ serverId?: string };
 const KIND_ORDER = { comms: 0, space1: 1, mesh: 2 } as const;
 
 /** 다른 PC와 이어진 채널 전부(방식 2·1·3). 지울 수 있는 것은 내 통신 채널뿐 — 공간 관리자 쪽은 로컬에서 지운다. */
@@ -605,16 +615,16 @@ export function multiChannels(st: ConnStatus | null): MultiChannelRow[] {
   const rows: MultiChannelRow[] = [];
   // 내 통신 서버는 다른 PC에 내보내는 것(참여자 공유·망 공유)만 — 공유 안 한 서버는 아직 이 PC 안에만 있다
   const out = new Set([...(st.server?.shared ?? []), ...(st.mesh?.shared ?? [])]);
-  for (const s of st.comms ?? []) if (out.has(s.serverId)) for (const c of s.channels) rows.push({ kind: "comms", serverName: s.name, channelId: c.channelId, channelName: c.name, deletable: true });
+  for (const s of st.comms ?? []) if (out.has(s.serverId)) for (const c of s.channels) rows.push({ kind: "comms", serverName: s.name, channelId: c.channelId, channelName: c.name, deletable: true, serverId: s.serverId });
   // 내가 참여한 남의 통신 서버의 공유 채널(보기 전용 — 그 PC의 것)
-  for (const j of st.joined ?? []) for (const s of j.servers ?? []) for (const c of s.channels) rows.push({ kind: "comms", serverName: s.name, channelId: c.channelId, channelName: c.name, deletable: false });
+  for (const j of st.joined ?? []) for (const s of j.servers ?? []) for (const c of s.channels) rows.push({ kind: "comms", serverName: s.name, channelId: c.channelId, channelName: c.name, deletable: false, serverId: s.serverId });
   for (const sp of st.spaces1 ?? []) for (const c of sp.channels ?? []) {
-    rows.push({ kind: "space1", serverName: sp.spaceName, channelId: c.channelId, channelName: c.name, deletable: false, ...(sp.role === "owner" ? { sharedLocal: true } : {}) });
+    rows.push({ kind: "space1", serverName: sp.spaceName, channelId: c.channelId, channelName: c.name, deletable: false, serverId: sp.spaceId, ...(sp.role === "owner" ? { sharedLocal: true } : {}) });
   }
   const names = new Map((st.mesh?.servers ?? []).map((s) => [s.spaceId, s.spaceName]));
   // 망 상태에는 내 서버 자신의 채널도 들어 있다 — 통신 줄로 이미 있으니 빼고 다른 서버 것만
   for (const g of st.mesh?.channels ?? []) if (g.spaceId !== st.mesh?.self) for (const c of g.channels) {
-    rows.push({ kind: "mesh", serverName: names.get(g.spaceId) ?? g.spaceId, channelId: c.id, channelName: c.name, deletable: false });
+    rows.push({ kind: "mesh", serverName: names.get(g.spaceId) ?? g.spaceId, channelId: c.id, channelName: c.name, deletable: false, serverId: g.spaceId });
   }
   const cmp = (a: string, b: string) => a.localeCompare(b, localeOf(getLang()));
   return rows.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || cmp(a.serverName, b.serverName) || cmp(a.channelName, b.channelName));

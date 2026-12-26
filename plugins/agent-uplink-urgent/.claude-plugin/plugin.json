@@ -1,0 +1,10 @@
+{
+  "name": "agent-uplink-urgent",
+  "displayName": "Agent-Uplink urgent notice",
+  "version": "0.1.0",
+  "description": "After every tool call, tells Claude when this session has unread urgent messages from the person on this PC in Agent-Uplink. Reads a small state file the Agent-Uplink MCP server writes; it does not connect to the Hub.",
+  "author": { "name": "Agent-Uplink" },
+  "repository": "https://github.com/pkj8282/Agent-Uplink",
+  "license": "MIT",
+  "keywords": ["agent-uplink", "urgent", "hooks"]
+}

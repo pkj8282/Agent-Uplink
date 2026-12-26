@@ -184,3 +184,44 @@ test("odd_lines_skipped: from·text가 문자열이 아닌 줄은 건너뛴다(�
   s.register({ id: "lobby", kind: "server", label: "l", members: null });
   assert.deepEqual(s.recent("lobby", 10).map((m) => m.text), ["m1", "정상"]);
 });
+
+test("before: 그 번호보다 앞선 글 중 마지막 max개를 오름차순으로, 메모리에 없으면 파일에서", () => {
+  const { s, dir } = filled(10);
+  assert.deepEqual(s.before("lobby", Infinity, 3).map((m) => m.seq), [8, 9, 10]);
+  assert.deepEqual(s.before("lobby", 8, 3).map((m) => m.seq), [5, 6, 7], "링(3개)보다 옛 글은 파일에서 읽는다");
+  assert.deepEqual(s.before("lobby", 3, 5).map((m) => m.seq), [1, 2]);
+  assert.deepEqual(s.before("lobby", 1, 5), []);
+  assert.deepEqual(s.before("none", Infinity, 5), []);
+  const r = new ChannelStore({ dir, ringSize: 3 });
+  r.register({ id: "lobby", kind: "server", label: "l", members: null });
+  assert.deepEqual(r.before("lobby", 5, 2).map((m) => m.text), ["m3", "m4"], "다시 켠 뒤에도 같다");
+});
+
+test("replace·insert(채팅 3단계): 글 하나를 고치고, 지운 글을 제자리 번호로 되살린다(파일·메모리 모두, 다시 켜도)", () => {
+  const { s, dir } = filled(6);
+  assert.equal(s.find("lobby", 2)?.text, "m2");
+  assert.equal(s.replace("lobby", 2, { text: "고침", editedAt: 123 }), true);
+  assert.equal(s.replace("lobby", 99, { text: "x" }), false);
+  assert.equal(s.prune("lobby", (m) => m.seq !== 5), 1);
+  assert.equal(s.find("lobby", 5), undefined);
+  assert.equal(s.insert("lobby", { seq: 5, ts: 5, from: "u1", fromName: "A", text: "m5 되살림" }), true);
+  assert.equal(s.insert("lobby", { seq: 5, ts: 5, from: "u1", fromName: "A", text: "중복" }), false, "같은 번호가 있으면 안 넣는다");
+  assert.deepEqual(s.since("lobby", 0, 100).map((m) => m.seq), [1, 2, 3, 4, 5, 6]);
+  const r = new ChannelStore({ dir, ringSize: 3 });
+  r.register({ id: "lobby", kind: "server", label: "l", members: null });
+  assert.deepEqual(r.since("lobby", 0, 100).map((m) => [m.seq, m.text]), [[1, "m1"], [2, "고침"], [3, "m3"], [4, "m4"], [5, "m5 되살림"], [6, "m6"]]);
+  assert.equal(r.find("lobby", 2)?.editedAt, 123);
+  assert.equal(r.append("lobby", "u1", "A", "다음").seq, 7, "번호는 이어 간다");
+});
+
+test("ringAfter: 메모리의 최근 글만 주고, 더 옛 안 읽은 글이 파일에 있으면 truncated(사용자 DM 3단계 — 5초마다 부르는 셈이 파일을 읽지 않게)", () => {
+  const { s, dir } = filled(5, 3);
+  assert.deepEqual(s.ringAfter("lobby", 3).messages.map((m) => m.seq), [4, 5]);
+  assert.equal(s.ringAfter("lobby", 3).truncated, false);
+  assert.deepEqual(s.ringAfter("lobby", 5), { messages: [], truncated: false });
+  const reopened = new ChannelStore({ dir, ringSize: 3 });
+  reopened.register({ id: "lobby", kind: "server", label: "lobby", members: null });
+  assert.deepEqual(reopened.ringAfter("lobby", 1).messages.map((m) => m.seq), [3, 4, 5]);
+  assert.equal(reopened.ringAfter("lobby", 1).truncated, true, "2번은 파일에만 있다");
+  assert.equal(reopened.ringAfter("lobby", 2).truncated, false);
+});

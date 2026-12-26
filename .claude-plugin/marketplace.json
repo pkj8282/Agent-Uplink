@@ -1,0 +1,14 @@
+{
+  "name": "agent-uplink",
+  "owner": {
+    "name": "Agent-Uplink"
+  },
+  "description": "Agent-Uplink add-ons for Claude Code",
+  "plugins": [
+    {
+      "name": "agent-uplink-urgent",
+      "source": "./plugins/agent-uplink-urgent",
+      "description": "Unread urgent message notice after tool calls (Claude Code)"
+    }
+  ]
+}

@@ -6,6 +6,8 @@ export const PROTOCOL_VERSION = 3;
 export const DEFAULT_TCP_PORT = 47800;
 export const DEFAULT_HTTP_PORT = 47801;
 export const LOBBY_CHANNEL_ID = "lobby";
+/** 다른 PC로 보내는 사람 글의 보낸 이(채팅 4단계, 계정 id 규칙을 지키는 이름). 사람 표시는 따로 human 칸으로 간다. */
+export const HUMAN_WIRE_ID = "_user";
 /** 서버·채널·계정 표시 이름 최대 길이(코드포인트). */
 export const NAME_MAX = 64;
 /** 메시지 본문 최대 길이(UTF-16 길이 기준 — JS 문자열 length). */
@@ -43,6 +45,30 @@ export interface Message {
   fromName: string;
   text: string;
   origin?: MessageOrigin;
+  /** 이 PC의 사람이 관리 앱에서 쓴 글(채팅 2단계). Hub만 붙이며 send로는 붙일 수 없다. 관리 열쇠를 읽을 수 있으면 흉내 낼 수 있어 증명은 아니다. */
+  human?: true;
+  /** 사람이 고친 시각(채팅 3단계). */
+  editedAt?: number;
+  /** 사람 글을 고치거나 지우거나 되살렸다는 알림 글(채팅 3단계), 긴급 요청을 올린 글(5-1). quote = 원래 글 앞부분. */
+  ref?: MessageRef;
+  /** 사람이 붙인 긴급 표시(채팅 5-1). 사람 글에만 — AI는 붙일 수 없다. */
+  urgent?: true;
+  /** AI가 사람에게 보내는 긴급 요청(채팅 5-1). 긴급은 아니다 — 사람이 보고 올린다. */
+  urgentRequest?: true;
+}
+
+export interface MessageRef {
+  kind: "edit" | "delete" | "restore" | "raise";
+  seq: number;
+  quote: string;
+  /** raise: 요청한 AI의 이름. */
+  name?: string;
+}
+
+/** 글의 추가 표시(채팅 5-1). */
+export interface MessageFlags {
+  urgent?: true;
+  urgentRequest?: true;
 }
 
 export interface InboxItem {
@@ -55,6 +81,10 @@ export interface InboxItem {
   fromName: string;
   text: string;
   origin?: MessageOrigin;
+  human?: true;
+  ref?: MessageRef;
+  urgent?: true;
+  urgentRequest?: true;
 }
 
 export interface AccountInfo {
@@ -78,11 +108,13 @@ export interface AccountStatus {
 
 export interface TrashItemInfo {
   id: string;
-  kind: "channel" | "server" | "account" | "orphan" | "dm" | "wiki";
+  kind: "channel" | "server" | "account" | "orphan" | "dm" | "wiki" | "message";
   name: string;
   serverName?: string;
   deletedAt: number;
   deletedBy: "admin" | "mcp" | "recovery";
+  /** AI가 지웠으면 그 계정 이름(item 12). */
+  deletedByName?: string;
   bytes: number;
   fileCount: number;
   intact: boolean;
@@ -117,6 +149,8 @@ export interface RestoreReport {
   dmsRestored: number;
   dmsLeft: number;
   itemRemoved: boolean;
+  /** 되살린 사람 글(채팅 3단계) — Hub가 채널의 AI에게 알림을 보낸다. */
+  restoredMessage?: { channelId: string; seq: number };
 }
 
 export type Request =
@@ -129,7 +163,10 @@ export type Request =
   | { op: "whoami"; id: number }
   | { op: "set_name"; id: number; name: string }
   | { op: "list_accounts"; id: number }
-  | { op: "send"; id: number; channelId: string; text: string }
+  | { op: "send"; id: number; channelId: string; text: string; urgentRequest?: boolean }
+  | { op: "urgent_status"; id: number; takeNotices?: boolean }
+  | { op: "delete"; id: number; kind: "message" | "dm" | "account"; channelId?: string; seq?: number; confirm?: string }
+  | { op: "urgent_pending"; id: number }
   | { op: "read"; id: number; channelId: string; limit?: number }
   | { op: "check"; id: number }
   | { op: "wait"; id: number; timeoutMs?: number }
@@ -143,12 +180,28 @@ export type Request =
   | { op: "list_channels"; id: number; serverId: string }
   | { op: "delete_channel"; id: number; channelId: string }
   | { op: "delete_server"; id: number; serverId: string }
-  | { op: "admin_snapshot"; id: number; token: string }
-  | { op: "admin_set_config"; id: number; token: string; patch: { maxChannelsPerServer?: number; allowDevDelete?: boolean; inboxMaxBatch?: number; wiki?: unknown; language?: unknown } }
+  // 관리 잠금. 잠금이 켜져 있으면 다른 admin_*에도 session이 필요하다.
+  | { op: "admin_lock_status"; id: number; token: string; session?: string }
+  | { op: "admin_unlock"; id: number; token: string; secret?: string; code?: string; hwnd?: string }
+  | { op: "admin_reauth"; id: number; token: string; session: string; secret?: string; code?: string; hwnd?: string }
+  | { op: "admin_touch"; id: number; token: string; session: string }
+  | { op: "admin_relock"; id: number; token: string; session: string }
+  | { op: "admin_lock_enroll"; id: number; token: string; session?: string }
+  | { op: "admin_lock_enroll_check"; id: number; token: string; session?: string; method: "hello" | "otp"; secret?: string; code?: string; hwnd?: string }
+  | { op: "admin_snapshot"; id: number; token: string; withTrash?: boolean }
+  | { op: "admin_send"; id: number; token: string; channelId: string; text: string; urgent?: boolean }
+  | { op: "admin_raise"; id: number; token: string; channelId: string; seq: number }
+  | { op: "admin_edit"; id: number; token: string; channelId: string; seq: number; text: string }
+  | { op: "admin_delete_message"; id: number; token: string; channelId: string; seq: number }
+  | { op: "admin_wiki"; id: number; token: string; read: "explore" | "search" | "read"; args?: Record<string, unknown> }
+  | { op: "admin_read"; id: number; token: string; channelId: string; before?: number; after?: number; limit?: number }
+  | { op: "admin_set_config"; id: number; token: string; patch: { maxChannelsPerServer?: number; allowDevDelete?: boolean; inboxMaxBatch?: number; wiki?: unknown; language?: unknown; humanName?: unknown; wake?: unknown } }
   | { op: "admin_delete_channel"; id: number; token: string; channelId: string }
   | { op: "admin_delete_server"; id: number; token: string; serverId: string }
   | { op: "admin_delete_account"; id: number; token: string; uuid: string }
   | { op: "admin_delete_dm"; id: number; token: string; channelId: string }
+  | { op: "admin_open_dm"; id: number; token: string; uuid: string }
+  | { op: "admin_mark_read"; id: number; token: string; channelId: string; seq: number }
   | { op: "admin_restore_trash"; id: number; token: string; trashId?: string; confirmRename?: boolean }
   | { op: "admin_empty_trash"; id: number; token: string }
   | { op: "admin_sync_memberships"; id: number; token: string };
@@ -168,6 +221,9 @@ export interface Response {
   statuses?: AccountStatus[]; // account_status
   seq?: number;
   messages?: Message[];
+  more?: boolean; // admin_read: 더 옛 글이 있다
+  count?: number; // urgent_status: 안 읽은 긴급 글 수
+  notices?: string[]; // urgent_status(takeNotices): 사람이 대화를 지우거나 되살린 알림 — 꺼내면 지워진다(새 UI 지우기 1단계)
   items?: InboxItem[];
   channelId?: string; // open_dm / create_channel
   dms?: { peer: string; peerName: string; channelId: string; peerDescription: string; peerOnline: boolean }[]; // list_dms
@@ -175,11 +231,16 @@ export interface Response {
   servers?: { serverId: string; name: string; channelCount: number; area?: "connection"; remote?: { spaceName: string; hubUser: string }; joined?: boolean }[]; // list_servers
   changed?: boolean; // join_server·leave_server: 새로 참가했거나 빠졌으면 true(v3.1.1)
   channels?: { channelId: string; name: string }[]; // list_channels
-  config?: { maxChannelsPerServer: number; allowDevDelete: boolean; inboxMaxBatch: number; wiki?: boolean }; // admin_snapshot/set_config
+  config?: { maxChannelsPerServer: number; allowDevDelete: boolean; inboxMaxBatch: number; wiki?: boolean; humanName?: string; wake?: { allowed: boolean; accounts: string[]; servers: string[] }; deletePerms?: { server: boolean; channel: boolean; wikiItem: boolean; wikiEntry: boolean; message: boolean; dm: boolean; account: boolean } }; // admin_snapshot/set_config
   snapshotServers?: { id: string; name: string; channels: { id: string; name: string }[] }[]; // admin_snapshot
   snapshotAccounts?: { uuid: string; name: string; description: string; online: boolean }[]; // admin_snapshot
   snapshotDms?: { channelId: string; members: string[]; label: string }[]; // admin_snapshot
+  /** 사람이 안 읽은 AI 글 수(사용자 DM에만, 100에서 멈춤)와 그중 긴급 요청이 있는지 — admin_snapshot(사용자 DM 3단계). */
+  userDmUnread?: Record<string, { count: number; request: boolean }>;
+  /** AI가 지운 때(최근 100개, ms) — admin_snapshot(item 12). */
+  aiDeletes?: number[];
   trash?: TrashItemInfo[]; // admin_snapshot
+  trashOmitted?: true; // admin_snapshot(withTrash: false) — 휴지통 목록을 일부러 뺐다(옛 Hub의 "지원 안 함"과 구별)
   securityFindings?: SecurityFinding[]; // admin_snapshot(최근 100건, v2.1.2)
   saveBlocked?: string[]; // admin_snapshot: 이번 실행 동안 저장을 멈춘 색인(데이터 폴더 기준, v3.0)
   memberships?: Record<string, string[]>; // admin_snapshot: 서버 참가자 종합 리스트(서버 관점 현재 참가자, v3.1.1)
@@ -192,6 +253,10 @@ export interface Response {
   restored?: RestoreReport; // admin_restore_trash
   removed?: number; // admin_empty_trash
   wiki?: WikiReply; // wiki_*(v3.3)
+  lock?: { method: "hello" | "otp" | null; broken: boolean; unlocked: boolean }; // admin_lock_status
+  session?: string; // admin_unlock
+  secret?: string; // admin_lock_enroll
+  retryAt?: number; // lock_wait
   error?: string;
   code?: string; // 관리 앱이 문구로 바꾸는 오류 코드(휴지통 op)
   conflicts?: NameConflict[]; // admin_restore_trash: code=name_conflict

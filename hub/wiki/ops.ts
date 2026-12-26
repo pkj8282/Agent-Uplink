@@ -13,6 +13,8 @@ export interface WikiCaller extends Author {
   /** 연결 하나(세션). 약속을 본 적이 있는지를 여기에 매단다. */
   session: object;
   allowDelete: boolean;
+  /** Wiki 글 하나 지우기(대상별 삭제 권한 wikiEntry, 지우기 2단계). 없으면 허용(옛 동작). */
+  allowEntryDelete?: boolean;
 }
 export interface WikiOpsDeps {
   store: WikiStore;
@@ -529,6 +531,7 @@ export class WikiOps {
     const n = c ? null : this.node(q.uuid);
     if (c?.node.kind === "space" && c.node.contents.length === 1) throw new WikiError("wiki_promise_required"); // 약속 없는 아공간이 되지 않게
     if (n && !who.allowDelete) throw new WikiError("dev_delete_disabled");
+    if (c && who.allowEntryDelete === false) throw new WikiError("dev_delete_disabled");
     const { uuid, title } = c?.content ?? n!;
     if (!this.d.remove(uuid)) throw new WikiError("wiki_not_found", { id: uuid });
     return { type: "done", what: "deleted", uuid, title };

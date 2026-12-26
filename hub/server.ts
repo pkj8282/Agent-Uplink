@@ -5,8 +5,12 @@ import path from "node:path";
 import { encodeFrame, FrameDecoder, FrameTooLargeError } from "../shared/framing.js";
 import { renderViewerHtml, isAllowedHost } from "./viewer.js";
 import { ViewerAuth } from "./viewerAuth.js";
-import { loadConfig, saveConfig, Config } from "./config.js";
+import { loadConfig, saveConfig, Config, LEGACY_DELETE_TARGETS, legacyAllow, type DeletePerms } from "./config.js";
 import { verifyAdminToken } from "./adminKey.js";
+import { LockManager, gateFor, type LockReply } from "./lock.js";
+import { RegistryLockStore } from "./lockStore.js";
+import { windowsHello } from "./hello.js";
+import { matchTotp, base32Decode, isTotpSecret, newTotpSecret } from "./totp.js";
 import { secureDataDir, SecureDeps } from "./secure.js";
 import { newNonce, isNonce, clientProof, hubProof, proofEquals } from "../shared/auth.js";
 import { ChannelStore } from "./channels.js";
@@ -17,11 +21,15 @@ import { WikiOps } from "./wiki/ops.js";
 import type { WikiReply } from "../shared/wiki.js";
 import { LEGACY_DIR, legacyUnread, retireLegacy } from "./legacyInbox.js";
 import { DmStore } from "./dm.js";
+import { HUMAN_ID, isHumanId } from "./human.js";
+import { HumanReadStore } from "./humanRead.js";
+import { NoticeStore, type NoticeWhat } from "./notices.js";
 import { ServerStore } from "./servers.js";
 import { MembershipStore } from "./memberships.js";
 import { nameKey, validateName } from "./names.js";
-import { isSafeAccountId } from "./ids.js";
-import { TrashStore } from "./trash.js";
+import { isSafeAccountId, isUuid } from "./ids.js";
+import { TrashStore, type TrashMeta } from "./trash.js";
+import { oneLine } from "../shared/controlChars.js";
 import { TrashOps } from "./trashOps.js";
 import { rebuildDmIndex } from "./recovery.js";
 import { hubMsg, type HubKey } from "./messages.js";
@@ -39,6 +47,7 @@ import {
   MAGIC,
   PROTOCOL_VERSION,
   LOBBY_CHANNEL_ID,
+  HUMAN_WIRE_ID,
   MAX_TEXT_LENGTH,
   MAX_READ_LIMIT,
   MAX_STORED_TEXT_LENGTH,
@@ -46,6 +55,7 @@ import {
   Channel,
   InboxItem,
   Message,
+  MessageRef,
   Request,
   Response,
 } from "../shared/protocol.js";
@@ -77,6 +87,10 @@ export interface HubOptions {
   supabaseInsecureForTest?: boolean;
   /** 시험 전용: 방식 1 공간 저장소(가짜). */
   space1BackendForTest?: (repo: string) => import("./connection/storage/backend.js").StorageBackend;
+  /** 관리 잠금 상태를 읽고 쓰는 곳. 생략하면 HKLM(시험은 메모리 저장소를 준다). */
+  lockStore?: import("./lockStore.js").LockStore;
+  /** 시험 전용: Windows 확인 창 대신. */
+  helloVerifier?: import("./hello.js").HelloVerifier;
 }
 
 interface Waiter {
@@ -95,8 +109,28 @@ interface ConnState {
   helloPending: boolean; // 보안 준비 전 응답을 기다리는 hello가 있음(연결당 하나만)
 }
 
+export { HUMAN_ID };
+
+/** 사용자 DM(사람 ↔ AI 하나, 채팅 DM 1단계)인가. 참가자 자리에 사람(HUMAN_ID)이 있다. */
+export function isUserDm(ch: Channel): boolean {
+  return ch.kind === "dm" && !!ch.members?.some(isHumanId);
+}
+
+/** 사람이 글을 쓸 수 있는 대화: 로비, 이 PC의 서버 채널, 다른 PC와 이어진 채널(통신 r:·내 통신·망 거울 m.·공간 거울 s1:, 채팅 4단계), 사용자 DM(DM 1단계). AI끼리 DM은 아니다. */
+export function humanCanWrite(ch: Channel): boolean {
+  return ch.kind === "server" || isUserDm(ch);
+}
+
+/** 사람 글을 고치거나 지울 수 있는 대화: 이 PC 안에서만 오가는 대화(다른 PC에 고침을 반영할 길이 없다). */
+export function humanCanEdit(ch: Channel): boolean {
+  return humanCanWrite(ch) && ch.area !== "connection" && !ch.id.startsWith("r:") && !ch.id.startsWith("m.") && !(ch.serverId ?? "").startsWith("s1:");
+}
+
 // Hub가 받는 요청 프레임 상한(정상 요청은 수 KB, 메시지 본문 상한 64K자 ≈ 최대 192KB).
 export const MAX_REQUEST_FRAME = 1024 * 1024;
+
+/** AI 지우기 한도(item 12, 주인 확정 F6): 계정마다 1분에. */
+const DELETE_PER_MINUTE = 10;
 
 export class Hub {
   protected opts: HubOptions;
@@ -112,6 +146,11 @@ export class Hub {
   protected wiki!: WikiStore;
   private wikiOps!: WikiOps;
   protected dm!: DmStore;
+  private humanRead!: HumanReadStore;
+  private readonly deleteLog = new Map<string, number[]>();
+  /** AI가 지운 때(최근 100개) — 관리 앱 아래 줄 "AI가 지운 것 n"(item 12). 시작 때 휴지통에서 한 번 채우고, 그 뒤로는 새 항목마다. */
+  private aiDeletes: number[] = [];
+  private notices!: NoticeStore;
   protected servers!: ServerStore;
   /** 서버 참가자 종합 리스트(v3.1.1) — 계정·서버와 따로 된 저장소. */
   protected memberships!: MembershipStore;
@@ -128,6 +167,8 @@ export class Hub {
   private http: http.Server;
   private sseClients = new Set<http.ServerResponse>();
   private viewerAuth = new ViewerAuth();
+  /** 관리 잠금(admin.key 2차 인증). 기본 꺼짐. */
+  private readonly lock: LockManager;
   private httpListening = false;
   private connections = new Set<net.Socket>();
   private waiters = new Map<string, Set<Waiter>>(); // uuid → 대기자들
@@ -149,6 +190,7 @@ export class Hub {
     this.ready.catch(() => { /* 실패는 hello 응답과 index.ts가 다룬다 */ });
     this.opts = opts;
     this.limits = { ...DEFAULT_LIMITS, ...opts.limits };
+    this.lock = new LockManager(opts.lockStore ?? new RegistryLockStore(), opts.helloVerifier ?? windowsHello);
     this.tcp = net.createServer((sock) => this.onConnection(sock));
     this.http = http.createServer((req, res) => this.onHttp(req, res));
   }
@@ -206,6 +248,8 @@ export class Hub {
       onCorrupt: (uuid) => process.stderr.write(`${this.msg("log_readstate_reset", { file: path.join(this.opts.dataDir, "readstate", `${uuid}.json`) })}\n`),
     });
     this.dm = new DmStore({ dir: this.opts.dataDir, guard });
+    this.humanRead = new HumanReadStore(this.opts.dataDir);
+    this.notices = new NoticeStore(this.opts.dataDir);
     this.servers = new ServerStore({ dir: this.opts.dataDir, guard });
     this.memberships = new MembershipStore({ dataDir: this.opts.dataDir });
     // 손상 원본을 백업하지 못해 이번 실행 동안 저장을 멈춘 색인은 알린다 — 이 실행에서 만든 DM·서버는 재시작 뒤 남지 않는다(v2.1.3).
@@ -233,6 +277,8 @@ export class Hub {
       },
     });
     this.trash = new TrashStore({ dir: this.opts.dataDir });
+    this.aiDeletes = this.trash.list().filter((t) => t.deletedBy === "mcp").map((t) => t.deletedAt).sort((a, b) => a - b).slice(-100);
+    this.trash.onCreate = (m) => { if (m.deletedBy === "mcp") this.aiDeletes = [...this.aiDeletes, m.deletedAt].slice(-100); };
     this.wiki = new WikiStore({ dataDir: this.opts.dataDir, guard });
     this.wikiOps = new WikiOps({
       store: this.wiki,
@@ -247,6 +293,7 @@ export class Hub {
       comms: () => this.conn.trashDeps(),
       memberships: this.memberships,
       wiki: this.wiki,
+      humanName: () => this.humanName(),
     });
     // 크래시로 중단된 삭제·복원을 먼저 마무리한다 — 이후 DM 재조정이 삭제 중이던 계정을 되살리지 않도록.
     this.trashOps.recoverPending();
@@ -258,9 +305,13 @@ export class Hub {
     for (const rec of this.dm.all()) {
       const [a, b] = rec.members;
       this.channels.register({ id: rec.channelId, kind: "dm", label: rec.label, members: [a, b] });
-      this.accounts.setDm(a, b, rec.channelId);
-      this.accounts.setDm(b, a, rec.channelId);
+      // 사람 쪽은 계정이 아니라 역색인을 두지 않는다(setDm이 유령 계정을 만든다)
+      if (!isHumanId(a)) this.accounts.setDm(a, b, rec.channelId);
+      if (!isHumanId(b)) this.accounts.setDm(b, a, rec.channelId);
     }
+    this.refreshUserDmLabels(); // 꺼져 있는 동안 이름이 바뀌었으면
+    // 사람이 읽은 위치가 없는 사용자 DM(3단계 전에 만든 것·기록 손상)은 지금 끝부터 센다 — 옛 글이 한꺼번에 안 읽은 글이 되지 않게
+    for (const rec of this.dm.all()) if (rec.members.some(isHumanId) && this.humanRead.get(rec.channelId) === undefined) this.humanRead.advance(rec.channelId, this.channels.lastSeq(rec.channelId));
     // 서버 채널 복원(전체 공개)
     for (const c of this.servers.allChannels()) {
       this.channels.register({ id: c.channelId, kind: "server", label: `${c.serverName}/${c.channelName}`, members: null, serverId: c.serverId });
@@ -363,10 +414,19 @@ export class Hub {
         case "admin_conn_storage_clear":
           c.uploader.clear();
           return { ok: true };
-        case "admin_conn_delete_channel":
-          return this.trashOps.deleteCommsChannel(String(q.channelId ?? ""), "admin") ? { ok: true } : fail("channel_not_found", "channel_not_found", { id: q.channelId });
-        case "admin_conn_delete_server":
-          return this.trashOps.deleteCommsServer(String(q.serverId ?? ""), "admin") ? { ok: true } : fail("server_not_found", "server_not_found", { id: q.serverId });
+        case "admin_conn_delete_channel": {
+          const before = this.beforeDelete([String(q.channelId ?? "")]);
+          if (!this.trashOps.deleteCommsChannel(String(q.channelId ?? ""), "admin")) return fail("channel_not_found", "channel_not_found", { id: q.channelId });
+          this.noticeChange("deleted", "channel", before);
+          return { ok: true };
+        }
+        case "admin_conn_delete_server": {
+          const srv = c.trashDeps().store(false)?.getServer(String(q.serverId ?? ""));
+          const before = srv ? this.beforeDelete(srv.channels.map((x) => x.id), undefined, srv.name) : null;
+          if (!this.trashOps.deleteCommsServer(String(q.serverId ?? ""), "admin")) return fail("server_not_found", "server_not_found", { id: q.serverId });
+          this.noticeChange("deleted", "server", before);
+          return { ok: true };
+        }
         // ───── 방식 1 공간(v3.0 4단계, GitHub만) ─────
         case "admin_conn_s1_create": {
           const repo = q.repo;
@@ -592,14 +652,18 @@ export class Hub {
     }
   }
 
-  /** 뷰어의 Wiki 화면: 읽기 명령만. */
+  /** 사람이 보는 Wiki(브라우저 뷰어·새 UI)의 읽기: 명령 셋만, 고치기·지우기는 없다. */
+  private wikiRead(op: unknown, q: unknown, session: object): WikiReply {
+    if (!["explore", "search", "read"].includes(op as string) || !q || typeof q !== "object" || Array.isArray(q)) throw new WikiError("wiki_where_invalid");
+    return this.wikiOps.run(`wiki_${op as string}`, q as Record<string, unknown>, { uuid: "viewer", name: "viewer", session, allowDelete: false });
+  }
+
   private wikiHttp(url: URL, res: http.ServerResponse): void {
     const op = url.searchParams.get("op") ?? "";
     let body: object, status = 200;
     try {
       const q: unknown = JSON.parse(url.searchParams.get("q") ?? "{}");
-      if (!["explore", "search", "read"].includes(op) || !q || typeof q !== "object" || Array.isArray(q)) throw new WikiError("wiki_where_invalid");
-      body = this.wikiOps.run(`wiki_${op}`, q as Record<string, unknown>, { uuid: "viewer", name: "viewer", session: res, allowDelete: false });
+      body = this.wikiRead(op, q, res);
     } catch (e) {
       status = 400;
       body = e instanceof WikiError ? this.err(e.code, e.code as HubKey, e.params) : this.err("io_error", "io_error", { detail: (e as Error).message });
@@ -695,6 +759,7 @@ export class Hub {
       this.stateBySock.delete(sock);
       this.connections.delete(sock);
       this.connStates.delete(state);
+      this.lock.dropOwner(state);
       if (state.uuid && state.waiter) this.removeWaiter(state.uuid, state.waiter);
       this.maybeIdle();
     });
@@ -724,10 +789,21 @@ export class Hub {
       }
       return state.uuid;
     };
-    const adminAuth = (): boolean => {
+    const adminKeyAuth = (): boolean => {
       const token = (req as { token?: unknown }).token;
       if (!this.adminKey || !verifyAdminToken(this.adminKey, token)) {
         reply(this.err("admin_auth_failed", "admin_auth_failed"));
+        return false;
+      }
+      return true;
+    };
+    // 모든 관리 명령의 문: admin.key, 그리고 잠금이 켜져 있으면 세션(되돌릴 수 없거나 밖으로 나가는 일은 방금 다시 인증).
+    const adminAuth = (): boolean => {
+      if (!adminKeyAuth()) return false;
+      const q = req as unknown as { op: string; session?: unknown; patch?: unknown };
+      const gate = this.lock.check(q.session, gateFor(q));
+      if (gate !== "ok") {
+        reply(this.err(gate, gate));
         return false;
       }
       return true;
@@ -838,6 +914,46 @@ export class Hub {
         return;
       }
 
+      case "admin_lock_status": {
+        if (!adminAuth()) return;
+        reply({ ok: true, lock: this.lock.status((req as { session?: unknown }).session) });
+        return;
+      }
+      case "admin_unlock":
+      case "admin_reauth": {
+        if (!adminAuth()) return;
+        const q = req as unknown as { session?: unknown; secret?: unknown; code?: unknown; hwnd?: unknown };
+        const done = req.op === "admin_unlock" ? this.lock.unlock(state, q, this.msg("lock_prompt")) : this.lock.reauth(q.session, q, this.msg("lock_prompt"));
+        this.replyLock(done, reply, () => { if (sock.destroyed) this.lock.dropOwner(state); });
+        return;
+      }
+      case "admin_touch":
+      case "admin_relock": {
+        if (!adminAuth()) return;
+        const session = (req as { session?: unknown }).session;
+        if (req.op === "admin_touch") this.lock.touch(session);
+        else this.lock.relock(session);
+        reply({ ok: true });
+        return;
+      }
+      // 잠금 켜기·바꾸기 전 확인(상태를 바꾸지 않는다 — 켜는 것은 관리 앱이 UAC로 HKLM에 쓴다). 잠금이 켜져 있으면 다시 인증이 필요하다.
+      case "admin_lock_enroll": {
+        if (!adminAuth()) return;
+        reply({ ok: true, secret: newTotpSecret() });
+        return;
+      }
+      case "admin_lock_enroll_check": {
+        if (!adminAuth()) return;
+        const q = req as unknown as { method?: unknown; secret?: unknown; code?: unknown; hwnd?: unknown };
+        if (q.method === "hello") {
+          this.replyLock(this.lock.askHello(q.hwnd, this.msg("lock_prompt")), reply);
+          return;
+        }
+        const good = isTotpSecret(q.secret) && typeof q.code === "string" && matchTotp(base32Decode(q.secret), q.code, Date.now()) !== null;
+        reply(good ? { ok: true } : this.err("lock_code_wrong", "lock_code_wrong"));
+        return;
+      }
+
       case "whoami": {
         const uuid = needLogin();
         if (!uuid) return;
@@ -854,7 +970,9 @@ export class Hub {
           reply(this.err(v.code, "name_invalid", v.params));
           return;
         }
-        reply({ ok: true, name: this.accounts.setName(uuid, v.name) });
+        const renamed = this.accounts.setName(uuid, v.name);
+        this.refreshUserDmLabels();
+        reply({ ok: true, name: renamed });
         if (this.accounts.get(uuid)?.area === "connection") this.conn.accountsChanged();
         return;
       }
@@ -875,6 +993,12 @@ export class Hub {
           reply(this.err("peer_required", "peer_required"));
           return;
         }
+        if (isHumanId(req.peer)) {
+          // AI가 사람에게 DM을 건다(DM 결정 D1). 다른 PC와 이어지는 연결 계정은 안 된다(D6).
+          const r = this.openUserDm(uuid);
+          reply("code" in r ? this.err(r.code, r.code) : { ok: true, channelId: r.channelId });
+          return;
+        }
         const peer = this.resolvePeer(req.peer, uuid);
         if ("code" in peer) {
           reply(this.err(peer.code, peer.code, peer.params));
@@ -888,13 +1012,15 @@ export class Hub {
         const uuid = needLogin();
         if (!uuid) return;
         const me = this.accounts.get(uuid)!;
-        const dms = Object.entries(me.dm).map(([peerUuid, channelId]) => ({
-          peer: peerUuid,
-          peerName: this.accounts.get(peerUuid)?.name ?? peerUuid.slice(0, 8),
-          channelId,
-          peerDescription: this.accounts.get(peerUuid)?.description ?? "",
-          peerOnline: this.isOnline(peerUuid),
-        }));
+        const dms = Object.entries(me.dm).map(([peerUuid, channelId]) => isHumanId(peerUuid)
+          ? { peer: peerUuid, peerName: this.humanName(), channelId, peerDescription: this.msg("dm_user_description"), peerOnline: false }
+          : {
+            peer: peerUuid,
+            peerName: this.accounts.get(peerUuid)?.name ?? peerUuid.slice(0, 8),
+            channelId,
+            peerDescription: this.accounts.get(peerUuid)?.description ?? "",
+            peerOnline: this.isOnline(peerUuid),
+          });
         reply({ ok: true, dms });
         return;
       }
@@ -1022,7 +1148,7 @@ export class Hub {
       case "delete_channel": {
         const uuid = needLogin();
         if (!uuid) return;
-        if (!this.config.allowDevDelete) {
+        if (!this.config.deletePerms.channel) {
           reply(this.err("dev_delete_disabled", "dev_delete_disabled"));
           return;
         }
@@ -1037,7 +1163,7 @@ export class Hub {
       case "delete_server": {
         const uuid = needLogin();
         if (!uuid) return;
-        if (!this.config.allowDevDelete) {
+        if (!this.config.deletePerms.server) {
           reply(this.err("dev_delete_disabled", "dev_delete_disabled"));
           return;
         }
@@ -1065,7 +1191,7 @@ export class Hub {
           reply(this.err("channel_not_found", "channel_not_found", { id: req.channelId }));
           return;
         }
-        if (ch.members && !ch.members.includes(uuid)) {
+        if (ch.members && !this.isMember(ch, uuid)) {
           reply(this.err("channel_forbidden", "channel_forbidden"));
           return;
         }
@@ -1105,7 +1231,9 @@ export class Hub {
           reply(this.err("text_hidden_too_long", "text_hidden_too_long", { max: MAX_STORED_TEXT_LENGTH }));
           return;
         }
-        const msg = this.channels.append(ch.id, uuid, name, text);
+        // 긴급 요청(채팅 5-1): AI가 사람에게 "급하다"고 알린다. 긴급 표시(urgent)는 AI가 붙일 수 없다.
+        const urgentRequest = (req as { urgentRequest?: unknown }).urgentRequest === true ? true as const : undefined;
+        const msg = this.channels.append(ch.id, uuid, name, text, undefined, undefined, undefined, { urgentRequest });
         reply({ ok: true, seq: msg.seq });
         this.notify(ch, msg);
         if (ch.area === "connection") this.conn.onLocalMessage(ch, msg);
@@ -1120,7 +1248,7 @@ export class Hub {
           reply(this.err("channel_not_found", "channel_not_found", { id: req.channelId }));
           return;
         }
-        if (ch.members && !ch.members.includes(uuid)) {
+        if (ch.members && !this.isMember(ch, uuid)) {
           reply(this.err("channel_forbidden", "channel_forbidden"));
           return;
         }
@@ -1134,6 +1262,124 @@ export class Hub {
         }
         const limit = typeof req.limit === "number" && req.limit > 0 ? Math.min(req.limit, MAX_READ_LIMIT) : 50;
         reply({ ok: true, messages: this.channels.recent(ch.id, limit) });
+        return;
+      }
+
+      // 채팅 5-1: 안 읽은 긴급 글 수(MCP가 모든 도구 결과 끝에 알린다). 읽은 위치는 옮기지 않는다.
+      case "delete": {
+        // item 12(주인 확정 F1~F9): AI가 지우기 — 도구 하나에 kind(message·dm·account). 대상별 스위치(기본 꺼짐), 자기 것만, 휴지통으로.
+        const uuid = needLogin();
+        if (!uuid) return;
+        const q = req as { kind?: unknown; channelId?: unknown; seq?: unknown; confirm?: unknown };
+        const kind = q.kind;
+        if (kind !== "message" && kind !== "dm" && kind !== "account") {
+          reply(this.err("delete_kind_invalid", "delete_kind_invalid"));
+          return;
+        }
+        if (!this.config.deletePerms[kind]) {
+          // 옛 allowDevDelete와 무관한 새 스위치라 따로 안내한다(옛 문구는 공개 스킬 문서가 인용 — 그대로 둔다)
+          reply(this.err("ai_delete_disabled", "ai_delete_disabled", { kind: this.msg(`ai_delete_kind_${kind}` as HubKey) }));
+          return;
+        }
+        const acc = this.accounts.get(uuid)!;
+        const actor = { uuid, name: acc.name };
+        const ch = typeof q.channelId === "string" ? this.channels.getChannel(q.channelId) : undefined;
+        // 먼저 대상을 검사하고, 지울 수 있을 때만 한도를 쓴다(거절은 한도에 넣지 않는다)
+        if (kind === "message") {
+          if (!ch || !this.canSee(ch, uuid)) {
+            reply(this.err("channel_not_found", "channel_not_found", { id: String(q.channelId) }));
+            return;
+          }
+          // 다른 PC와 이어진 대화는 안 된다(지움을 그쪽에 반영할 길이 없다 — 사람 글 고치기와 같은 규칙)
+          if (ch.area === "connection" || ch.id.startsWith("r:") || ch.id.startsWith("m.") || (ch.serverId ?? "").startsWith("s1:")) {
+            reply(this.err("delete_local_only", "delete_local_only"));
+            return;
+          }
+          const seq = Number.isSafeInteger(q.seq) ? (q.seq as number) : -1;
+          const m = this.channels.find(ch.id, seq);
+          if (!m) {
+            reply(this.err("message_not_found", "message_not_found"));
+            return;
+          }
+          // 자기 글만(다른 AI 글·사람 글·알림 줄은 안 됨, F1·F2)
+          if (m.from !== uuid || m.human || m.ref || m.origin) {
+            reply(this.err("delete_own_only", "delete_own_only"));
+            return;
+          }
+          if (!this.takeDeleteBudget(uuid)) {
+            reply(this.err("delete_rate_limited", "delete_rate_limited", { n: DELETE_PER_MINUTE }));
+            return;
+          }
+          if (!this.trashOps.deleteMessage(ch.id, seq, "mcp", actor)) {
+            reply(this.err("message_not_found", "message_not_found"));
+            return;
+          }
+          // 그 대화에 "지웠습니다" 알림 줄(사람 글 지우기와 같은 모양, 쓴 이는 그 AI) — 몰래 지우지 못하게
+          const quote = [...m.text.replace(/\s+/g, " ").trim()].slice(0, 40).join("");
+          const note = this.channels.append(ch.id, uuid, acc.name, "", undefined, undefined, { kind: "delete", seq, quote });
+          this.notify(ch, note);
+          reply({ ok: true, seq });
+          return;
+        }
+        if (kind === "dm") {
+          const id = typeof q.channelId === "string" ? q.channelId : "";
+          const rec = this.dm.get(id);
+          if (!rec || !rec.members.includes(uuid)) {
+            reply(this.err("dm_not_found", "dm_not_found"));
+            return;
+          }
+          if (rec.members.some(isHumanId)) {
+            reply(this.err("dm_user_human_only", "dm_user_human_only")); // 사용자 DM은 사람만 지운다(D7·F2)
+            return;
+          }
+          if (!this.takeDeleteBudget(uuid)) {
+            reply(this.err("delete_rate_limited", "delete_rate_limited", { n: DELETE_PER_MINUTE }));
+            return;
+          }
+          const before = this.beforeDelete([id]);
+          if (!this.trashOps.deleteDm(id, "mcp", actor)) {
+            reply(this.err("dm_not_found", "dm_not_found"));
+            return;
+          }
+          if (before) this.noticeChange("deleted", "dm", { ...before, uuids: before.uuids.filter((u) => u !== uuid) }, acc.name); // 상대 AI에게
+          reply({ ok: true });
+          return;
+        }
+        // account: 자기 계정만, 이름을 그대로 다시 적어야(F4). 사용자(사람)와의 DM이 있으면 거절 — 계정을 지우면 그 DM도 휴지통으로 가는데, 사용자 DM은 사람만 지운다(D7, 보안 검토)
+        if (this.dm.byMember(uuid).some((r) => r.members.some(isHumanId))) {
+          reply(this.err("delete_account_user_dm", "delete_account_user_dm"));
+          return;
+        }
+        if (q.confirm !== acc.name) {
+          reply(this.err("delete_confirm_mismatch", "delete_confirm_mismatch"));
+          return;
+        }
+        if (!this.takeDeleteBudget(uuid)) {
+          reply(this.err("delete_rate_limited", "delete_rate_limited", { n: DELETE_PER_MINUTE }));
+          return;
+        }
+        const peers = this.dmPeers(uuid);
+        this.trashOps.deleteAccount(uuid, "mcp", actor);
+        this.notices.removeAccount(uuid);
+        this.noticeChange("deleted", "account", { uuids: peers, name: acc.name, channelId: "", kind: "dm", count: 0 }, acc.name);
+        reply({ ok: true });
+        return;
+      }
+
+      case "urgent_status": {
+        const uuid = needLogin();
+        if (!uuid) return;
+        // takeNotices: 도구 결과 끝에 붙일 지우기·되살리기 알림을 함께 꺼낸다(새 UI 지우기 1단계, 결정 B — check·wait는 그대로).
+        const notices = (req as { takeNotices?: unknown }).takeNotices === true ? this.notices.take(uuid, 10).map((n) => this.noticeText(n)) : undefined;
+        reply({ ok: true, count: this.urgentUnread(uuid), ...(notices?.length ? { notices } : {}) });
+        return;
+      }
+
+      // 채팅 5-2: 지금 소켓으로 알릴 긴급 글(깨우기가 켜진 계정·서버, 전체 스위치가 켜져 있을 때). 읽은 위치는 옮기지 않는다.
+      case "urgent_pending": {
+        const uuid = needLogin();
+        if (!uuid) return;
+        reply({ ok: true, items: this.urgentPending(uuid) });
         return;
       }
 
@@ -1177,6 +1423,8 @@ export class Hub {
 
       case "admin_snapshot": {
         if (!adminAuth()) return;
+        // 휴지통 목록은 항목마다 파일을 읽어 비싸다 — 새 UI는 휴지통 화면이 보일 때만 달라고 한다(최적화, 기본은 넣음 = 옛 동작)
+        const withTrash = (req as { withTrash?: unknown }).withTrash !== false;
         reply({
           ok: true,
           config: { ...this.config },
@@ -1193,7 +1441,9 @@ export class Hub {
             ...(a.area === "connection" ? { area: "connection" as const } : {}),
           })),
           snapshotDms: this.dm.all().map((r) => ({ channelId: r.channelId, members: [...r.members], label: r.label })),
-          trash: this.trash.list(),
+          userDmUnread: this.userDmUnread(), // 사람의 안 읽은 수(사용자 DM에만, D4)
+          aiDeletes: this.aiDeletes, // AI가 지운 때(item 12, 아래 줄 알림)
+          ...(withTrash ? { trash: this.trash.list() } : { trashOmitted: true as const }),
           securityFindings: this.security.recent(100),
           memberships: this.memberships.all(), // 서버 참가자 종합 리스트(서버 관점 현재 참가자, v3.1.1)
           membershipHistory: this.memberships.history(), // 서버 관점 참가 전적
@@ -1201,6 +1451,19 @@ export class Hub {
           // 손상 원본을 백업하지 못해 이번 실행 동안 저장을 멈춘 색인(데이터 폴더 기준, v3 Minor ①).
           saveBlocked: [...([[this.dm, "dm"], [this.servers, "servers"]] as const).filter(([s]) => s.saveBlocked).map(([, sub]) => `${sub}/index.json`), ...(this.memberships.saveBlocked ? ["memberships.json"] : [])],
         });
+        return;
+      }
+
+      // 새 UI의 Wiki 화면: 브라우저 뷰어의 /wiki와 같은 읽기
+      case "admin_wiki": {
+        if (!adminAuth()) return;
+        if (!this.config.wiki) { reply(this.err("wiki_disabled", "wiki_disabled")); return; }
+        try {
+          reply({ ok: true, wiki: this.wikiRead(req.read, req.args ?? {}, {}) });
+        } catch (e) {
+          if (!(e instanceof WikiError)) throw e;
+          reply(this.err(e.code, e.code as HubKey, e.params));
+        }
         return;
       }
 
@@ -1214,6 +1477,157 @@ export class Hub {
         const report = this.memberships.sync({ servers: real, accounts: this.accounts.allUuids() });
         this.settlePositions(); // 새로 참가 처리됐고 위치가 없으면 지금부터
         reply({ ok: true, ...report });
+        return;
+      }
+
+      // 채팅 2단계: 이 PC의 사람이 관리 앱에서 쓴 글. Hub가 human 표시를 붙인다(AI의 send로는 못 붙인다).
+      // 쓸 수 있는 곳: 로비와 이 PC의 서버 채널(참가와 무관, 규칙 3). AI끼리 DM(규칙 4)과 다른 PC와 이어진 대화(4단계)는 아직 못 쓴다.
+      case "admin_send": {
+        if (!adminAuth()) return;
+        if (typeof req.text !== "string" || req.text.length === 0) {
+          reply(this.err("text_invalid", "text_invalid"));
+          return;
+        }
+        if (req.text.length > MAX_TEXT_LENGTH) {
+          reply(this.err("text_too_long", "text_too_long", { max: MAX_TEXT_LENGTH }));
+          return;
+        }
+        const ch = this.channels.getChannel(req.channelId);
+        if (!ch) {
+          reply(this.err("channel_not_found", "channel_not_found", { id: req.channelId }));
+          return;
+        }
+        if (!humanCanWrite(ch)) {
+          reply(this.err("human_write_forbidden", "human_write_forbidden"));
+          return;
+        }
+        const urgent = (req as { urgent?: unknown }).urgent === true;
+        if (urgent && !humanCanEdit(ch)) {
+          reply(this.err("urgent_local_only", "urgent_local_only")); // 5-1: 긴급은 이 PC 안의 대화만
+          return;
+        }
+        const text = this.security.guard(req.text, { source: "request", where: "admin_send", field: "text", account: HUMAN_ID, keepLineBreaks: true });
+        if (text.length > MAX_STORED_TEXT_LENGTH) {
+          reply(this.err("text_hidden_too_long", "text_hidden_too_long", { max: MAX_STORED_TEXT_LENGTH }));
+          return;
+        }
+        const name = this.config.humanName || this.msg("human_default_name");
+        // 다른 PC와 이어진 대화(채팅 4단계): 저장·전달은 상대 서버의 메아리가 맡는다. 계정 id 규칙에 맞는 보낸 이 이름을 쓴다.
+        if (ch.id.startsWith("m.") || ch.id.startsWith("r:")) {
+          const who = { uuid: HUMAN_WIRE_ID, name };
+          const sent = ch.id.startsWith("m.") ? this.conn.sendMesh(ch.id, who, text, true) : this.conn.sendRemote(ch.id, who, text, true);
+          void sent.then((r) => {
+            if (r.ok) reply({ ok: true, seq: r.seq });
+            else if (r.code === "connection_lost") reply(this.err("connection_lost", "connection_lost"));
+            else reply(this.err(r.code, "remote_send_failed", { code: r.code }));
+          });
+          return;
+        }
+        const msg = this.channels.append(ch.id, HUMAN_ID, name, text, undefined, true, undefined, urgent ? { urgent: true } : {});
+        reply({ ok: true, seq: msg.seq });
+        this.notify(ch, msg);
+        if (ch.area === "connection") this.conn.onLocalMessage(ch, msg); // 내 통신 채널: 참여 PC와 망으로
+        return;
+      }
+
+      // 채팅 3단계: 사람 글 고치기·지우기. 이 PC의 사람이 쓴 글만(알림 글 제외). 그때마다 채널의 AI에게 알림 글 하나(AI는 원래 글을 이미 읽었을 수 있다).
+      case "admin_edit":
+      case "admin_delete_message": {
+        if (!adminAuth()) return;
+        const q = req as { channelId?: unknown; seq?: unknown; text?: unknown };
+        const ch = typeof q.channelId === "string" ? this.channels.getChannel(q.channelId) : undefined;
+        if (!ch) {
+          reply(this.err("channel_not_found", "channel_not_found", { id: String(q.channelId) }));
+          return;
+        }
+        const seq = Number.isSafeInteger(q.seq) ? (q.seq as number) : -1;
+        const old = this.channels.find(ch.id, seq);
+        if (!old) {
+          reply(this.err("message_not_found", "message_not_found"));
+          return;
+        }
+        if (old.human !== true || old.ref || old.origin || !humanCanEdit(ch)) {
+          reply(this.err("human_edit_forbidden", "human_edit_forbidden"));
+          return;
+        }
+        const quote = [...old.text.replace(/\s+/g, " ").trim()].slice(0, 40).join("");
+        if (req.op === "admin_delete_message") {
+          if (!this.trashOps.deleteMessage(ch.id, seq, "admin")) {
+            reply(this.err("message_not_found", "message_not_found"));
+            return;
+          }
+          reply({ ok: true, seq: this.postHumanNotice(ch, { kind: "delete", seq, quote }, "") });
+          return;
+        }
+        if (typeof q.text !== "string" || q.text.length === 0) {
+          reply(this.err("text_invalid", "text_invalid"));
+          return;
+        }
+        if (q.text.length > MAX_TEXT_LENGTH) {
+          reply(this.err("text_too_long", "text_too_long", { max: MAX_TEXT_LENGTH }));
+          return;
+        }
+        const text = this.security.guard(q.text, { source: "request", where: "admin_edit", field: "text", account: HUMAN_ID, keepLineBreaks: true });
+        if (text.length > MAX_STORED_TEXT_LENGTH) {
+          reply(this.err("text_hidden_too_long", "text_hidden_too_long", { max: MAX_STORED_TEXT_LENGTH }));
+          return;
+        }
+        this.channels.replace(ch.id, seq, { text, editedAt: Date.now() });
+        reply({ ok: true, seq: this.postHumanNotice(ch, { kind: "edit", seq, quote }, text) });
+        return;
+      }
+
+      // 채팅 5-1: 사람이 AI의 긴급 요청을 보고 긴급으로 올린다 — 요청 내용이 사람의 긴급 글로 그 채널에 한 번 간다.
+      case "admin_raise": {
+        if (!adminAuth()) return;
+        const q = req as { channelId?: unknown; seq?: unknown };
+        const ch = typeof q.channelId === "string" ? this.channels.getChannel(q.channelId) : undefined;
+        if (!ch) {
+          reply(this.err("channel_not_found", "channel_not_found", { id: String(q.channelId) }));
+          return;
+        }
+        const seq = Number.isSafeInteger(q.seq) ? (q.seq as number) : -1;
+        const asked = this.channels.find(ch.id, seq);
+        if (!asked) {
+          reply(this.err("message_not_found", "message_not_found"));
+          return;
+        }
+        if (!asked.urgentRequest) {
+          reply(this.err("raise_forbidden", "raise_forbidden"));
+          return;
+        }
+        if (!humanCanEdit(ch)) {
+          reply(this.err("urgent_local_only", "urgent_local_only"));
+          return;
+        }
+        if (this.channels.since(ch.id, seq, Number.MAX_SAFE_INTEGER).some((m) => m.ref?.kind === "raise" && m.ref.seq === seq)) {
+          reply(this.err("already_raised", "already_raised"));
+          return;
+        }
+        const quote = [...asked.text.replace(/\s+/g, " ").trim()].slice(0, 40).join("");
+        const msg = this.channels.append(ch.id, HUMAN_ID, this.config.humanName || this.msg("human_default_name"), asked.text, undefined, true, { kind: "raise", seq, quote, name: asked.fromName }, { urgent: true });
+        reply({ ok: true, seq: msg.seq });
+        this.notify(ch, msg);
+        return;
+      }
+
+      // 새 UI 채팅(사람용 보기): 관리 열쇠로 이 PC의 모든 대화를 읽기만 한다. 계정의 읽은 위치는 건드리지 않는다.
+      case "admin_read": {
+        if (!adminAuth()) return;
+        const ch = this.channels.getChannel(req.channelId);
+        if (!ch) {
+          reply(this.err("channel_not_found", "channel_not_found", { id: req.channelId }));
+          return;
+        }
+        const limit = typeof req.limit === "number" && Number.isSafeInteger(req.limit) && req.limit > 0 ? Math.min(req.limit, MAX_READ_LIMIT) : 50;
+        if (typeof req.after === "number" && Number.isFinite(req.after)) {
+          reply({ ok: true, messages: this.channels.since(ch.id, req.after, limit), more: false });
+          return;
+        }
+        const before = typeof req.before === "number" && Number.isFinite(req.before) ? req.before : Infinity;
+        const got = this.channels.before(ch.id, before, limit + 1);
+        const more = got.length > limit;
+        reply({ ok: true, messages: more ? got.slice(1) : got, more });
         return;
       }
 
@@ -1233,6 +1647,12 @@ export class Hub {
           reply(this.err("config_dev_delete_invalid", "config_dev_delete_invalid"));
           return;
         }
+        const dp = (patch as { deletePerms?: unknown }).deletePerms;
+        if (dp !== undefined && (!dp || typeof dp !== "object" || Array.isArray(dp)
+          || Object.entries(dp).some(([k, v]) => !["server", "channel", "wikiItem", "wikiEntry", "message", "dm", "account"].includes(k) || typeof v !== "boolean"))) {
+          reply(this.err("config_delete_perms_invalid", "config_delete_perms_invalid"));
+          return;
+        }
         if (patch.wiki !== undefined && typeof patch.wiki !== "boolean") {
           reply(this.err("config_wiki_invalid", "config_wiki_invalid"));
           return;
@@ -1241,42 +1661,117 @@ export class Hub {
           reply(this.err("config_language_invalid", "config_language_invalid"));
           return;
         }
+        let wake: Config["wake"] | undefined;
+        if (patch.wake !== undefined) {
+          const w = patch.wake as { allowed?: unknown; accounts?: unknown; servers?: unknown } | null;
+          const list = (v: unknown, ok: (s: string) => boolean) => v === undefined || (Array.isArray(v) && v.length <= 500 && v.every((x) => typeof x === "string" && ok(x)));
+          if (!w || typeof w !== "object" || (w.allowed !== undefined && typeof w.allowed !== "boolean")
+            || !list(w.accounts, isSafeAccountId) || !list(w.servers, (x) => x === LOBBY_CHANNEL_ID || isUuid(x))) {
+            reply(this.err("config_wake_invalid", "config_wake_invalid"));
+            return;
+          }
+          wake = {
+            allowed: typeof w.allowed === "boolean" ? w.allowed : this.config.wake.allowed,
+            accounts: Array.isArray(w.accounts) ? [...new Set(w.accounts as string[])] : this.config.wake.accounts,
+            servers: Array.isArray(w.servers) ? [...new Set(w.servers as string[])] : this.config.wake.servers,
+          };
+        }
+        if (wake) this.config.wake = wake;
+        let humanName: string | undefined;
+        if (patch.humanName !== undefined) {
+          if (patch.humanName === "") humanName = "";
+          else {
+            const v = validateName(patch.humanName, "account", this.nameGuard("admin_set_config", "@user"));
+            if (!v.ok) {
+              reply(this.err("config_human_name_invalid", "config_human_name_invalid"));
+              return;
+            }
+            humanName = v.name;
+          }
+        }
+        if (humanName !== undefined) {
+          this.config.humanName = humanName;
+          this.refreshUserDmLabels();
+        }
         if (patch.maxChannelsPerServer !== undefined) this.config.maxChannelsPerServer = patch.maxChannelsPerServer;
         if (patch.inboxMaxBatch !== undefined) this.config.inboxMaxBatch = patch.inboxMaxBatch;
-        if (patch.allowDevDelete !== undefined) this.config.allowDevDelete = patch.allowDevDelete;
+        // 옛 체크박스(allowDevDelete)는 세 대상을 함께, 새 화면은 대상별로(deletePerms). 둘 다 오면 대상별이 나중에 이긴다
+        if (patch.allowDevDelete !== undefined) for (const k of LEGACY_DELETE_TARGETS) this.config.deletePerms[k] = patch.allowDevDelete;
+        if (dp !== undefined) this.config.deletePerms = { ...this.config.deletePerms, ...(dp as Partial<DeletePerms>) };
+        this.config.allowDevDelete = legacyAllow(this.config.deletePerms);
         if (patch.wiki !== undefined) this.config.wiki = patch.wiki as boolean; // 위에서 검증함
         if (patch.language !== undefined) this.config.language = patch.language as "ko" | "en"; // 위에서 검증함
         saveConfig(this.opts.dataDir, this.config);
-        reply({ ok: true, config: { ...this.config } });
+        reply({ ok: true, config: { ...this.config, deletePerms: { ...this.config.deletePerms } } });
         return;
       }
 
       case "admin_delete_channel": {
         if (!adminAuth()) return;
+        const before = this.beforeDelete([req.channelId]);
         if (!this.trashOps.deleteChannel(req.channelId, "admin")) {
           reply(this.err("channel_not_found", "channel_not_found", { id: req.channelId }));
           return;
         }
+        this.noticeChange("deleted", "channel", before);
         reply({ ok: true });
         return;
       }
 
       case "admin_delete_server": {
         if (!adminAuth()) return;
+        const srv = typeof req.serverId === "string" ? this.servers.getServer(req.serverId) : undefined;
+        const before = srv ? this.beforeDelete(srv.channels.map((c) => c.id), srv.id, srv.name) : null;
         if (!this.trashOps.deleteServer(req.serverId, "admin")) {
           reply(this.err("server_not_found", "server_not_found", { id: req.serverId }));
           return;
         }
+        this.noticeChange("deleted", "server", before);
         reply({ ok: true });
+        return;
+      }
+
+      case "admin_mark_read": {
+        // 사람이 사용자 DM을 여기까지 봤다(3단계). 사용자 DM만, 앞으로만, 끝 번호를 넘지 않게.
+        if (!adminAuth()) return;
+        const q = req as { channelId?: unknown; seq?: unknown };
+        const ch = typeof q.channelId === "string" ? this.channels.getChannel(q.channelId) : undefined;
+        if (!ch || !isUserDm(ch)) {
+          reply(this.err("dm_not_found", "dm_not_found"));
+          return;
+        }
+        const seq = Number.isSafeInteger(q.seq) ? Math.min(Math.max(q.seq as number, 0), this.channels.lastSeq(ch.id)) : -1;
+        if (seq < 0) {
+          reply(this.err("message_not_found", "message_not_found"));
+          return;
+        }
+        this.humanRead.advance(ch.id, seq);
+        reply({ ok: true });
+        return;
+      }
+
+      case "admin_open_dm": {
+        // 사람이 AI에게 DM을 건다(DM 결정 D1·D2: AI 하나당 하나)
+        if (!adminAuth()) return;
+        const id = (req as { uuid?: unknown }).uuid;
+        if (typeof id !== "string" || !this.accounts.get(id)) {
+          reply(this.err("account_not_found", "account_not_found", { id: String(id) }));
+          return;
+        }
+        const r = this.openUserDm(id);
+        reply("code" in r ? this.err(r.code, r.code) : { ok: true, channelId: r.channelId });
         return;
       }
 
       case "admin_delete_dm": {
         if (!adminAuth()) return;
-        if (!this.trashOps.deleteDm((req as { channelId?: unknown }).channelId, "admin")) {
+        const dmId = (req as { channelId?: unknown }).channelId;
+        const before = typeof dmId === "string" && this.dm.get(dmId) ? this.beforeDelete([dmId]) : null;
+        if (!this.trashOps.deleteDm(dmId, "admin")) {
           reply(this.err("dm_not_found", "dm_not_found"));
           return;
         }
+        this.noticeChange("deleted", "dm", before);
         reply({ ok: true });
         return;
       }
@@ -1287,7 +1782,11 @@ export class Hub {
           reply(this.err("account_not_found", "account_not_found", { id: req.uuid }));
           return;
         }
+        const peers = this.dmPeers(req.uuid); // 지우기 전에 — 그 계정과 DM하던 AI에게 알린다(E5)
+        const name = this.accounts.get(req.uuid)!.name;
         this.trashOps.deleteAccount(req.uuid, "admin");
+        this.notices.removeAccount(req.uuid); // 지운 계정 앞으로 쌓인 알림은 버린다
+        this.noticeChange("deleted", "account", { uuids: peers, name, channelId: "", kind: "dm", count: 0 });
         reply({ ok: true });
         return;
       }
@@ -1295,8 +1794,16 @@ export class Hub {
       case "admin_restore_trash": {
         if (!adminAuth()) return;
         const q = req as { trashId?: unknown; confirmRename?: unknown };
+        const meta = typeof q.trashId === "string" && /^[\w-]+$/.test(q.trashId) ? this.trash.readMeta(q.trashId) : null;
         const r = this.trashOps.restore(q.trashId, q.confirmRename === true);
         this.settlePositions(); // 되살리며 참가자가 늘었거나 계정이 돌아왔으면
+        this.refreshUserDmLabels(); // 지운 사이 이름이 바뀌었을 수 있다
+        const back = r.ok ? r.report.restoredMessage : undefined;
+        const ch = back && this.channels.getChannel(back.channelId);
+        const m = back && ch ? this.channels.find(ch.id, back.seq) : undefined;
+        // 되살린 알림: 사람 글이면 본문을 함께, AI 글이면 본문 없이(사람 이름의 알림에 AI 글을 담으면 AI 글이 사람 글처럼 보인다 — 보안 검토, item 12)
+        if (ch && m) this.postHumanNotice(ch, { kind: "restore", seq: m.seq, quote: [...m.text.replace(/\s+/g, " ").trim()].slice(0, 40).join(""), ...(m.human ? {} : { name: m.fromName }) }, m.human ? m.text : "");
+        if (r.ok && meta) this.noticeRestored(meta);
         if (r.ok) reply({ ok: true, restored: r.report });
         else reply({ ...this.err(r.code, r.key, r.params), ...(r.conflicts ? { conflicts: r.conflicts } : {}) });
         return;
@@ -1370,6 +1877,16 @@ export class Hub {
     }
   }
 
+  private replyLock(done: Promise<LockReply>, reply: (res: Omit<Response, "id">) => void, after?: () => void): void {
+    void done.then(
+      (r) => {
+        reply(r.ok ? { ok: true, ...(r.session ? { session: r.session } : {}) } : { ...this.err(r.code, r.code), ...(r.retryAt ? { retryAt: r.retryAt } : {}) });
+        after?.();
+      },
+      (e: Error) => reply(this.err("io_error", "io_error", { detail: e.message })),
+    );
+  }
+
   /** v3 핸드셰이크 2단계. 연결당 1회 — 틀리면 응답 후 연결을 끊는다. */
   private handleAuth(sock: net.Socket, state: ConnState, q: { nonce?: unknown; proof?: unknown }, reply: (res: Omit<Response, "id">) => void): void {
     if (state.authed) {
@@ -1395,13 +1912,53 @@ export class Hub {
 
   // ───── 받기: 읽은 위치(v3.2) ─────
   /** 지금 이 계정이 볼 수 있는 채널인가: DM은 두 사람, 참가제 서버는 참가자, 통신 채널은 연결 계정, 로비는 모두. */
+  /** DM 참가자인가. 사용자 DM은 연결 계정이 되면(같은 id로 연결 영역 로그인) 막는다 — 다른 PC와 이어진 계정에는 사람 DM을 주지 않는다(D6, 이중 방어). */
+  private isMember(ch: Channel, uuid: string): boolean {
+    if (!ch.members?.includes(uuid)) return false;
+    return !(isUserDm(ch) && this.accounts.get(uuid)?.area === "connection");
+  }
+
   private canSee(ch: Channel, uuid: string): boolean {
-    if (ch.members) return ch.members.includes(uuid);
+    if (ch.members) return this.isMember(ch, uuid);
     if (ch.serverId) return this.memberships.isMember(ch.serverId, uuid);
     return ch.area !== "connection" || this.accounts.get(uuid)?.area === "connection";
   }
 
   /** 안 읽은 글을 상한까지 시간순으로 꺼내고 그만큼 읽은 위치를 옮긴다. 한 채널 안에서는 시계와 상관없이 번호 순서. */
+  /** 안 읽은 긴급 글 수(채팅 5-1). drain과 같은 대화·같은 읽은 위치로 센다. */
+  private urgentUnread(uuid: string): number {
+    if (!this.accounts.get(uuid)) return 0;
+    let n = 0;
+    for (const ch of this.channels.all()) {
+      if (!this.canSee(ch, uuid)) continue;
+      const mark = this.readState.mark(uuid, ch.id) ?? this.channels.lastSeq(ch.id);
+      n += this.channels.urgentAfter(ch.id, typeof mark === "number" ? mark : this.channels.seqBefore(ch.id, mark.fromTs));
+    }
+    return n;
+  }
+
+  /** 깨우기로 알릴 안 읽은 긴급 글(채팅 5-2). 최대 20개, 오래된 것부터. */
+  private urgentPending(uuid: string): InboxItem[] {
+    const w = this.config.wake;
+    if (!w.allowed || !this.accounts.get(uuid)) return [];
+    const byAccount = w.accounts.includes(uuid);
+    const out: InboxItem[] = [];
+    for (const ch of this.channels.all()) {
+      if (!this.canSee(ch, uuid)) continue;
+      const server = ch.serverId ?? (ch.id === LOBBY_CHANNEL_ID ? LOBBY_CHANNEL_ID : "");
+      if (!byAccount && !w.servers.includes(server)) continue;
+      const mark = this.readState.mark(uuid, ch.id) ?? this.channels.lastSeq(ch.id);
+      const last = typeof mark === "number" ? mark : this.channels.seqBefore(ch.id, mark.fromTs);
+      for (const seq of this.channels.urgentSeqsAfter(ch.id, last)) {
+        const m = this.channels.find(ch.id, seq);
+        if (!m) continue;
+        out.push({ seq: m.seq, ts: m.ts, channelId: ch.id, channelKind: ch.kind, channelLabel: ch.label, from: m.from, fromName: m.fromName, text: m.text,
+          human: true, urgent: true, ...(m.ref ? { ref: m.ref } : {}) });
+      }
+    }
+    return out.sort((a, b) => a.ts - b.ts).slice(0, 20);
+  }
+
   private drain(uuid: string): InboxItem[] {
     if (!this.accounts.get(uuid)) return []; // 삭제된 계정(끊기기 전 잔여 호출 등)에서도 크래시하지 않는다
     const max = this.config.inboxMaxBatch;
@@ -1441,7 +1998,8 @@ export class Hub {
       moved.set(h.ch.id, m.seq);
       out.push({
         seq: m.seq, ts: m.ts, channelId: h.ch.id, channelKind: h.ch.kind, channelLabel: h.ch.label,
-        from: m.from, fromName: m.fromName, text: m.text, ...(m.origin ? { origin: m.origin } : {}),
+        from: m.from, fromName: m.fromName, text: m.text, ...(m.origin ? { origin: m.origin } : {}), ...(m.human ? { human: true as const } : {}), ...(m.ref ? { ref: m.ref } : {}),
+        ...(m.urgent ? { urgent: true as const } : {}), ...(m.urgentRequest ? { urgentRequest: true as const } : {}),
       });
       if (!settle(h)) heads.splice(k, 1);
     }
@@ -1493,7 +2051,7 @@ export class Hub {
     // 다른 PC와 대화하는 계정은 막는다 — 남의 PC에서 온 글이 섞이거나 내용이 새어 나가지 않게.
     if (acc.area === "connection") return this.err("wiki_local_only", "wiki_local_only");
     try {
-      return { ok: true, wiki: this.wikiOps.run(q.op, q, { uuid, name: acc.name, session, allowDelete: this.config.allowDevDelete }) };
+      return { ok: true, wiki: this.wikiOps.run(q.op, q, { uuid, name: acc.name, session, allowDelete: this.config.deletePerms.wikiItem, allowEntryDelete: this.config.deletePerms.wikiEntry }) };
     } catch (e) {
       if (!(e instanceof WikiError)) throw e;
       const wiki = (e as { wiki?: WikiReply }).wiki;
@@ -1502,6 +2060,13 @@ export class Hub {
   }
 
   /** 휴지통에 있는 Wiki 글·요소·아공간. */
+  /** 사람 글을 고치거나 지우거나 되살렸다는 알림 글(채팅 3단계). 채널의 AI에게 한 번 간다. 알림 글의 번호를 돌려준다. */
+  private postHumanNotice(ch: Channel, ref: MessageRef, text: string): number {
+    const msg = this.channels.append(ch.id, HUMAN_ID, this.config.humanName || this.msg("human_default_name"), text, undefined, true, ref);
+    this.notify(ch, msg);
+    return msg.seq;
+  }
+
   private trashWiki(): { uuid: string; nodes: string[]; owner?: string }[] {
     return this.trash.list().flatMap((t) => (t.kind === "wiki" ? this.trash.readMeta(t.id)?.wiki ?? [] : []));
   }
@@ -1570,6 +2135,123 @@ export class Hub {
     if (matches.length > 1) return { code: "peer_ambiguous", params: { count: matches.length, peer } };
     if (matches[0].uuid === me) return { code: "dm_self" };
     return { uuid: matches[0].uuid };
+  }
+
+  private humanName(): string {
+    return this.config.humanName || this.msg("human_default_name");
+  }
+
+  /**
+   * 사람이 지우려는 대화를 쓰던 AI(지우기 전에 센다, 새 UI 지우기 1단계 E5): 그 채널을 볼 수 있는 계정 + 서버면 참가자.
+   * name은 알림에 쓸 이름(서버 이름, 채널은 "서버/채널", DM은 이름표).
+   */
+  private beforeDelete(channelIds: string[], serverId?: string, serverName?: string): { uuids: string[]; name: string; channelId: string; kind: "server" | "dm"; count: number } | null {
+    const chans = channelIds.map((id) => this.channels.getChannel(id)).filter((c): c is Channel => !!c);
+    if (!chans.length && !serverId && serverName === undefined) return null;
+    const set = new Set<string>();
+    for (const ch of chans) for (const u of this.accounts.allUuids()) if (this.canSee(ch, u)) set.add(u);
+    if (serverId) for (const u of this.memberships.membersOf(serverId)) if (this.accounts.get(u)) set.add(u);
+    const first = chans[0];
+    return { uuids: [...set], name: serverName ?? first?.label ?? "", channelId: first?.id ?? "", kind: first?.kind === "dm" ? "dm" : "server", count: chans.length };
+  }
+
+  /** by: AI가 지웠으면 그 계정 이름(item 12). 없으면 사람이 한 일. */
+  private noticeChange(change: "deleted" | "restored", what: NoticeWhat, w: ReturnType<Hub["beforeDelete"]>, by?: string): void {
+    if (!w || w.uuids.length === 0) return;
+    // 깨우지 않는다(E5): 다음 도구 결과 끝에 붙는다(check·wait 결과는 그대로)
+    this.notices.add(w.uuids, { ts: Date.now(), change, what, name: w.name, count: w.count, channelId: w.channelId, kind: w.kind, ...(by ? { by } : {}) });
+  }
+
+  /** AI 지우기 한도(F6): 계정마다 1분에 DELETE_PER_MINUTE개. 쓸 수 있으면 하나 쓰고 true. */
+  private takeDeleteBudget(uuid: string): boolean {
+    const now = Date.now();
+    const recent = (this.deleteLog.get(uuid) ?? []).filter((t) => now - t < 60_000);
+    if (recent.length >= DELETE_PER_MINUTE) { this.deleteLog.set(uuid, recent); return false; }
+    recent.push(now);
+    this.deleteLog.set(uuid, recent);
+    return true;
+  }
+
+  /** 알림 글은 받을 때 지금 언어로 만든다(파일에는 자료만). */
+  private noticeText(n: { change: "deleted" | "restored"; what: NoticeWhat; name: string; count: number; by?: string }): string {
+    // 이름은 AI가 정한 글자라 따옴표째 JSON으로 감싼다 — 믿는 알림 줄 안에서 이름이 끝난 척 지시를 이어 붙이지 못하게(보안 검토)
+    const p = { who: oneLine(this.humanName(), 64), what: this.msg(`notice_what_${n.what}` as HubKey), name: JSON.stringify(oneLine(n.name, 80)), count: n.count };
+    if (n.by !== undefined) { // AI가 지움(item 12)
+      const by = JSON.stringify(oneLine(n.by, 64));
+      return n.what === "account" ? this.msg("notice_ai_deleted_account", { by }) : this.msg("notice_ai_deleted", { ...p, by });
+    }
+    return n.change === "deleted" ? this.msg(n.what === "server" ? "notice_deleted_server" : n.what === "account" ? "notice_deleted_account" : "notice_deleted", p) : this.msg("notice_restored", p);
+  }
+
+  /** 그 계정과 DM하는 AI(사람 자리는 빼고). */
+  private dmPeers(uuid: string): string[] {
+    return this.dm.byMember(uuid).map((r) => (r.members[0] === uuid ? r.members[1] : r.members[0])).filter((u) => !isHumanId(u) && !!this.accounts.get(u));
+  }
+
+  /** 되살린 뒤: 되살린 대화를 볼 수 있게 된 AI에게 알린다. 계정이면 다시 이어진 DM 상대에게(지우기 2단계). */
+  private noticeRestored(meta: TrashMeta): void {
+    if (meta.kind === "account" && meta.account) {
+      const a = this.accounts.get(meta.account.uuid);
+      if (a) this.noticeChange("restored", "account", { uuids: this.dmPeers(a.uuid), name: a.name, channelId: "", kind: "dm", count: 0 });
+    } else if (meta.kind === "dm" && meta.dm) {
+      this.noticeChange("restored", "dm", this.beforeDelete([meta.dm.channelId]));
+    } else if ((meta.kind === "server" || meta.kind === "channel") && meta.channels) {
+      const ids = meta.channels.map((c) => c.id);
+      if (meta.kind === "server") this.noticeChange("restored", "server", this.beforeDelete(ids, meta.area === "connection" ? undefined : meta.serverId, meta.name));
+      else this.noticeChange("restored", "channel", this.beforeDelete(ids));
+    }
+  }
+
+  /**
+   * 사용자 DM마다 사람이 안 읽은 AI 글 수와, 그중 긴급 요청이 있는지(3단계). 사람 글(내 글·알림)은 세지 않는다. 수는 100에서 멈춘다.
+   * 스냅샷(5초마다)에서 부르므로 메모리의 최근 글만 본다 — 안 읽은 글이 그보다 옛것까지 있으면 100(99+)으로 본다.
+   */
+  private userDmUnread(): Record<string, { count: number; request: boolean }> {
+    const out: Record<string, { count: number; request: boolean }> = {};
+    for (const rec of this.dm.all()) {
+      if (!rec.members.some(isHumanId)) continue;
+      const mark = this.humanRead.get(rec.channelId) ?? this.channels.lastSeq(rec.channelId);
+      const { messages, truncated } = this.channels.ringAfter(rec.channelId, mark);
+      let count = truncated ? 100 : 0;
+      let request = false;
+      for (const m of messages) {
+        if (m.human) continue;
+        if (count < 100) count++;
+        if (m.urgentRequest) request = true;
+      }
+      out[rec.channelId] = { count, request };
+    }
+    return out;
+  }
+
+  /** 사용자 DM 이름표 = "AI 이름-사람 이름". 이름이 바뀌면 따라 바꾼다(옛 이름이 남지 않게, DM 2단계). */
+  private userDmLabel(ai: string): string {
+    return `${this.accounts.get(ai)?.name ?? ai.slice(0, 8)}-${this.humanName()}`;
+  }
+
+  private refreshUserDmLabels(): void {
+    for (const rec of this.dm.all()) {
+      const ai = rec.members.find((m) => !isHumanId(m));
+      if (!ai || !rec.members.some(isHumanId)) continue;
+      const label = this.userDmLabel(ai);
+      this.dm.setLabel(rec.channelId, label);
+      const ch = this.channels.getChannel(rec.channelId);
+      if (ch) ch.label = label;
+    }
+  }
+
+  /** 사용자 DM(사람 ↔ AI 하나)을 열거나 기존 것을 준다(DM 결정 D1·D2·D6). 역색인은 AI 쪽에만 둔다. */
+  private openUserDm(ai: string): { channelId: string } | { code: "dm_user_local_only" } {
+    const acc = this.accounts.get(ai)!;
+    if (acc.area === "connection") return { code: "dm_user_local_only" };
+    let rec = this.dm.findByPair(ai, HUMAN_ID);
+    if (!rec) {
+      rec = this.dm.create(ai, HUMAN_ID, this.userDmLabel(ai));
+      this.channels.register({ id: rec.channelId, kind: "dm", label: rec.label, members: [ai, HUMAN_ID] });
+      this.humanRead.advance(rec.channelId, this.channels.lastSeq(rec.channelId)); // 만든 뒤 들어온 AI 글부터 안 읽은 글
+    }
+    this.accounts.setDm(ai, HUMAN_ID, rec.channelId);
+    return { channelId: rec.channelId };
   }
 
   /** 기존 DM이면 그 channelId, 없으면 생성. 신규/기존 무관하게 양쪽 역색인을 항상 보장한다. */

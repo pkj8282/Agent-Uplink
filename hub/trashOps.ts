@@ -6,17 +6,18 @@ import { ChannelStore } from "./channels.js";
 import { ServerStore } from "./servers.js";
 import type { MembershipStore } from "./memberships.js";
 import { DmStore } from "./dm.js";
+import { isHumanId } from "./human.js";
 import { AccountStore } from "./accounts.js";
 import type { ReadState } from "./readState.js";
 import { WikiError, type WikiBox, type WikiStore } from "./wiki/store.js";
 import { TrashStore, TrashMeta, isTrashId, isUuidLogName, parseAccountRecord } from "./trash.js";
 import { uniqueName } from "./names.js";
-import { NameConflict, RestoreReport } from "../shared/protocol.js";
+import { Message, NameConflict, RestoreReport } from "../shared/protocol.js";
 import { hubMsg, type HubKey } from "./messages.js";
 import type { Lang } from "../shared/i18n.js";
 
 export type TrashErrorCode = "trash_missing" | "trash_not_restorable" | "trash_bad_id" | "channel_limit" | "trash_busy" | "name_conflict" | "dm_member_missing" | "dm_exists"
-  | "wiki_cell_taken" | "wiki_space_missing" | "wiki_item_missing" | "wiki_file_broken";
+  | "wiki_cell_taken" | "wiki_space_missing" | "wiki_item_missing" | "wiki_file_broken" | "message_channel_missing";
 export type RestoreResult =
   | { ok: true; report: RestoreReport }
   | { ok: false; code: TrashErrorCode; key: HubKey; params?: object; conflicts?: NameConflict[] };
@@ -35,6 +36,8 @@ export interface TrashDeps {
   trash: TrashStore;
   maxChannelsPerServer: () => number;
   wiki: WikiStore;
+  /** 사용자 DM의 휴지통 이름에 쓸 사람 이름(DM 1단계). */
+  humanName?: () => string;
   /** 콘솔 안내 언어. */
   lang: () => Lang;
   /** 통신 서버·채널(v3.0). 없으면 통신 항목은 다음 시작 때 마무리한다. */
@@ -55,6 +58,11 @@ export class TrashOps {
   constructor(private readonly d: TrashDeps) {}
 
   /** 같은 대상을 다루다 중간에 실패한(state=deleting) 항목. 다시 삭제하면 새 항목 대신 그것을 이어서 끝낸다. */
+  /** DM 참가자 자리가 살아 있는가: 계정이 있거나 사람(늘 있음). */
+  private memberOk(u: string): boolean {
+    return isHumanId(u) || !!this.d.accounts.get(u);
+  }
+
   private pendingDelete(match: (m: TrashMeta) => boolean): TrashMeta | null {
     for (const it of this.d.trash.list()) {
       const m = this.d.trash.readMeta(it.id);
@@ -152,7 +160,7 @@ export class TrashOps {
   }
 
   /** DM 하나를 휴지통으로(v2.1.2, 관리 앱). DM 색인에 없는 값(서버 채널 ID·lobby·형식 밖)은 false. */
-  deleteDm(channelId: unknown, by: By): boolean {
+  deleteDm(channelId: unknown, by: By, actor?: { uuid: string; name: string }): boolean {
     if (typeof channelId !== "string") return false;
     const pending = this.pendingDelete((m) => m.kind === "dm" && m.dm?.channelId === channelId);
     if (pending) {
@@ -162,9 +170,9 @@ export class TrashOps {
     const rec = this.d.dm.get(channelId);
     if (!rec) return false;
     const [a, b] = rec.members;
-    const nameOf = (u: string) => this.d.accounts.get(u)?.name ?? u.slice(0, 8);
+    const nameOf = (u: string) => (isHumanId(u) ? this.d.humanName?.() ?? u : this.d.accounts.get(u)?.name ?? u.slice(0, 8));
     const meta = this.d.trash.create("dm", {
-      deletedBy: by, name: `${nameOf(a)} ↔ ${nameOf(b)}`,
+      deletedBy: by, ...(actor ? { deletedByAccount: actor } : {}), name: `${nameOf(a)} ↔ ${nameOf(b)}`,
       dm: { channelId: rec.channelId, members: [a, b], label: rec.label },
     });
     this.finishDelete(meta);
@@ -197,7 +205,36 @@ export class TrashOps {
     return true;
   }
 
-  deleteAccount(uuid: string, by: By): boolean {
+  /** 사람 글 하나를 휴지통으로(채팅 3단계). 내용을 먼저 담은 뒤에만 로그에서 지운다. 지운 글을 돌려준다(없으면 null). */
+  deleteMessage(channelId: string, seq: number, by: By, actor?: { uuid: string; name: string }): Message | null {
+    const pending = this.pendingDelete((m) => m.kind === "message" && m.message?.channelId === channelId && m.message.seq === seq);
+    if (pending?.files.includes("message.json")) {
+      const kept = this.readMessage(pending);
+      this.finishDelete(pending);
+      return kept;
+    }
+    const ch = this.d.channels.getChannel(channelId);
+    const msg = ch ? this.d.channels.find(channelId, seq) : undefined;
+    if (!ch || !msg) return null;
+    const preview = [...msg.text.replace(/\s+/g, " ").trim()].slice(0, 60).join("");
+    const meta = this.d.trash.create("message", { deletedBy: by, ...(actor ? { deletedByAccount: actor } : {}), name: preview, serverName: ch.label, message: { channelId, seq } });
+    this.d.trash.writeFile(meta.id, "message.json", JSON.stringify(msg));
+    meta.files.push("message.json");
+    this.d.trash.writeMeta(meta);
+    this.finishDelete(meta);
+    return msg;
+  }
+
+  private readMessage(meta: TrashMeta): Message | null {
+    try {
+      const m = JSON.parse(this.d.trash.readFile(meta.id, "message.json") ?? "null") as Message | null;
+      return m && Number.isSafeInteger(m.seq) && typeof m.text === "string" && typeof m.from === "string" ? m : null;
+    } catch {
+      return null;
+    }
+  }
+
+  deleteAccount(uuid: string, by: By, actor?: { uuid: string; name: string }): boolean {
     const pending = this.pendingDelete((m) => m.kind === "account" && m.account?.uuid === uuid);
     if (pending) {
       this.finishDelete(pending);
@@ -210,7 +247,7 @@ export class TrashOps {
       peer: r.members[0] === uuid ? r.members[1] : r.members[0],
       label: r.label,
     }));
-    const meta = this.d.trash.create("account", { deletedBy: by, name: a.name, account: { uuid }, dms,
+    const meta = this.d.trash.create("account", { deletedBy: by, ...(actor ? { deletedByAccount: actor } : {}), name: a.name, account: { uuid }, dms,
       memberships: this.d.memberships?.serversOf(uuid) ?? [],
       membershipHistory: Object.entries(this.d.memberships?.history() ?? {}).filter(([, l]) => l.includes(uuid)).map(([s]) => s),
     });
@@ -341,6 +378,13 @@ export class TrashOps {
         this.repackWiki(meta);
         this.d.wiki.drop(meta.wiki!.uuid);
         break;
+      case "message":
+        if (!meta.files.includes("message.json")) {
+          trash.remove(meta.id); // 내용을 담기 전에 꺼졌다 — 글이 로그에 그대로 있으므로 빈 항목만 치운다
+          return;
+        }
+        channels.prune(meta.message!.channelId, (m) => m.seq !== meta.message!.seq); // 멱등(이미 지웠으면 0)
+        break;
       case "orphan": {
         const [sub, file] = meta.name.split("/");
         if ((sub === "servers" || sub === "dm") && file) {
@@ -405,9 +449,13 @@ export class TrashOps {
     }
     if (meta.kind === "dm") {
       const { channelId, members } = meta.dm!;
-      if (!this.d.accounts.get(members[0]) || !this.d.accounts.get(members[1])) return fail("dm_member_missing", "dm_member_missing");
+      if (!this.memberOk(members[0]) || !this.memberOk(members[1])) return fail("dm_member_missing", "dm_member_missing");
       const other = this.d.dm.findByPair(members[0], members[1]);
       if (other && other.channelId !== channelId) return fail("dm_exists", "dm_exists");
+    }
+    if (meta.kind === "message") {
+      if (!this.d.channels.getChannel(meta.message!.channelId)) return fail("message_channel_missing", "message_channel_missing");
+      if (!this.readMessage(meta)) return fail("trash_missing", "trash_missing_or_damaged");
     }
     if (meta.kind === "wiki") {
       // 자리 검사와 되돌리기가 한 번에 된다(자리가 없으면 아무것도 바뀌지 않는다)
@@ -429,6 +477,19 @@ export class TrashOps {
   private finishRestore(meta: TrashMeta): RestoreReport {
     const { trash, channels, dm, accounts, readState } = this.d;
     const report: RestoreReport = { renamed: [], dmsRestored: 0, dmsLeft: 0, itemRemoved: false };
+    if (meta.kind === "message") {
+      const m = this.readMessage(meta);
+      const { channelId, seq } = meta.message!;
+      // 이미 그 자리에 있으면(되살리다 꺼진 뒤 다시) 넣지 않고 항목만 치운다
+      if (m && channels.getChannel(channelId) && !channels.find(channelId, seq)) {
+        const { channelId: _drop, ...rest } = m;
+        channels.insert(channelId, { ...rest, seq });
+      }
+      trash.remove(meta.id);
+      report.itemRemoved = true;
+      report.restoredMessage = { channelId, seq };
+      return report;
+    }
     if (meta.kind === "wiki") {
       let box: unknown = null;
       try { box = JSON.parse(trash.readFile(meta.id, "wiki.json") ?? "null"); } catch { /* unpack이 거절한다 */ }
@@ -480,7 +541,7 @@ export class TrashOps {
     if (meta.kind === "dm") {
       const { channelId, members, label } = meta.dm!;
       // 크래시 재실행 중 멤버가 사라졌으면 붙이지 않는다(setDm이 유령 계정을 만들지 않게) — 항목은 done으로 남겨 다시 시도.
-      if (!accounts.get(members[0]) || !accounts.get(members[1])) {
+      if (!this.memberOk(members[0]) || !this.memberOk(members[1])) {
         meta.state = "done";
         trash.writeMeta(meta);
         return report;
@@ -489,8 +550,8 @@ export class TrashOps {
       if (meta.files.includes(file)) trash.moveOut(meta.id, file, channels.pathOf("dm", channelId));
       dm.restore({ channelId, members: [members[0], members[1]], label });
       channels.register({ id: channelId, kind: "dm", label, members: [members[0], members[1]] });
-      accounts.setDm(members[0], members[1], channelId);
-      accounts.setDm(members[1], members[0], channelId);
+      if (!isHumanId(members[0])) accounts.setDm(members[0], members[1], channelId); // 사람 쪽은 역색인 없음(유령 계정 방지)
+      if (!isHumanId(members[1])) accounts.setDm(members[1], members[0], channelId);
       trash.remove(meta.id);
       report.itemRemoved = true;
       return report;
@@ -524,7 +585,7 @@ export class TrashOps {
       for (const d of meta.dms ?? []) {
         const file = `${d.channelId}.jsonl`;
         const already = dm.get(d.channelId); // 크래시 재실행: 이미 붙인 DM
-        const canAttach = already || (accounts.get(d.peer) && !dm.findByPair(uuid, d.peer));
+        const canAttach = already || (this.memberOk(d.peer) && !dm.findByPair(uuid, d.peer));
         if (!canAttach) {
           left.push(d);
           continue;
@@ -533,7 +594,7 @@ export class TrashOps {
         if (!already) dm.restore({ channelId: d.channelId, members: [uuid, d.peer], label: d.label });
         channels.register({ id: d.channelId, kind: "dm", label: d.label, members: [uuid, d.peer] });
         accounts.setDm(uuid, d.peer, d.channelId);
-        accounts.setDm(d.peer, uuid, d.channelId);
+        if (!isHumanId(d.peer)) accounts.setDm(d.peer, uuid, d.channelId);
         report.dmsRestored++;
       }
       report.dmsLeft = left.length;

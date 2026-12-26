@@ -13,7 +13,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chunkMessages, decodeFragment, encodeFragment, peekFragment } from "../../../shared/archive.js";
 import type { SigningKeys } from "../../../shared/connCrypto.js";
 import { generateWrapKeys, seal, unseal, unwrapKey, wrapKey } from "../../../shared/keywrap.js";
-import { MAX_STORED_TEXT_LENGTH, type Channel, type Message, type MessageOrigin } from "../../../shared/protocol.js";
+import { MAX_STORED_TEXT_LENGTH, type Channel, type Message, type MessageOrigin, type MessageRef } from "../../../shared/protocol.js";
 import { openEnvelope, signEnvelope } from "../../../shared/signed.js";
 import { decodeSpaceInvite, encodeSpaceInvite, makeJoinRequest, readJoinRequest } from "../../../shared/spaceInvite.js";
 import type { ChannelStore } from "../../channels.js";
@@ -480,7 +480,13 @@ export class SpaceSync {
     if (text.length > MAX_STORED_TEXT_LENGTH) return;
     const fromName = this.d.guard(typeof m.fromName === "string" ? m.fromName.slice(0, 64) : "?", "fromName");
     const from = `${hubId}:${this.d.guard(typeof m.from === "string" ? m.from.slice(0, 128) : "?", "from")}`;
-    const msg = this.d.channels.append(local, from, fromName, text, origin);
+    // 사람 글과 그 고침·지움 알림(채팅 4단계): 다른 PC의 주장이라 늘 원격 출처와 함께. 알림의 번호는 그 PC의 번호다.
+    const human = (m as { human?: unknown }).human === true ? true as const : undefined;
+    const r = (m as { ref?: Partial<MessageRef> }).ref;
+    const ref: MessageRef | undefined = human && r && typeof r === "object" && (r.kind === "edit" || r.kind === "delete" || r.kind === "restore") && Number.isSafeInteger(r.seq)
+      ? { kind: r.kind, seq: r.seq!, quote: this.d.guard(String(r.quote ?? "").slice(0, 80), "quote") }
+      : undefined;
+    const msg = this.d.channels.append(local, from, fromName, text, origin, human, ref);
     this.d.deliver(ch, msg);
   }
 

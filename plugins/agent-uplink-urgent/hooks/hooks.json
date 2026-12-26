@@ -1,0 +1,13 @@
+{
+  "description": "Agent-Uplink: unread urgent message notice after tool calls",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/urgent-hook.mjs\"", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}

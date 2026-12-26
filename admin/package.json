@@ -1,6 +1,6 @@
 {
   "name": "agent-uplink-admin",
-  "version": "3.3.1",
+  "version": "3.4.0",
   "private": true,
   "description": "Agent-Uplink 관리 도구(설정·삭제·조회)",
   "author": "Hello, System!",
@@ -10,6 +10,7 @@
   "scripts": {
     "build": "npm run typecheck && node scripts/clean.mjs && tsc && node scripts/copy-static.mjs",
     "start": "npm run build && electron .",
+    "start:old-ui": "npm run build && electron . --old-ui",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "dist": "npm run build && electron-builder --win portable"
   },
@@ -17,6 +18,7 @@
     "@types/node": "^22.0.0",
     "electron": "^44.10.2",
     "electron-builder": "^26.15.3",
+    "jsqr": "1.4.0",
     "typescript": "^5.5.0"
   },
   "build": {
@@ -38,5 +40,8 @@
       "artifactName": "AgentUplinkAdmin-${version}-portable.exe"
     },
     "copyright": "Copyright (c) 2026 Hello, System!"
+  },
+  "dependencies": {
+    "qrcode-generator": "2.0.4"
   }
 }

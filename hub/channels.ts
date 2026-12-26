@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Channel, Message, MessageOrigin } from "../shared/protocol.js";
+import { Channel, Message, MessageFlags, MessageOrigin, MessageRef } from "../shared/protocol.js";
 import { Guard, plainGuard } from "./securityLog.js";
 import { writeFileAtomic } from "./fsutil.js";
 
@@ -11,6 +11,8 @@ interface Entry {
   older: boolean;
   seq: number;
   file: string;
+  /** 긴급 글 번호(채팅 5-1, 오름차순) — 안 읽은 긴급 글 수를 파일을 읽지 않고 센다. */
+  urgent: number[];
 }
 
 export class ChannelStore {
@@ -52,7 +54,7 @@ export class ChannelStore {
   private load(ch: Channel, file?: string): void {
     file ??= this.pathFor(ch);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const entry: Entry = { channel: ch, ring: [], older: false, seq: 0, file };
+    const entry: Entry = { channel: ch, ring: [], older: false, seq: 0, file, urgent: [] };
     if (fs.existsSync(file)) {
       const raw = fs.readFileSync(file, "utf8");
       // 쓰다 꺼져 끝이 잘린 줄이면 줄을 바꿔 둔다 — 다음 글이 그 줄에 붙어 같이 깨지지 않게(글은 여기에만 있다)
@@ -60,6 +62,12 @@ export class ChannelStore {
         try { fs.appendFileSync(file, "\n"); } catch { /* 쓰기 실패는 append와 같은 관례 */ }
       }
       const lines = raw.split("\n").filter(Boolean);
+      for (const line of lines) {
+        if (!line.includes('"urgent":true')) continue; // 빠른 거름 — 진짜인지는 parseLine이 본다
+        const m = this.parseLine(line);
+        if (m?.urgent) entry.urgent.push(m.seq);
+      }
+      entry.urgent.sort((a, b) => a - b);
       entry.older = lines.length > this.ringSize;
       for (const line of lines.slice(-this.ringSize)) {
         const m = this.parseLine(line);
@@ -89,6 +97,19 @@ export class ChannelStore {
           hubUser: this.guard(String(m.origin.hubUser ?? ""), { ...at, field: "hubUser" }),
         };
       }
+      if ((m as { human?: unknown }).human !== true) delete (m as { human?: unknown }).human; // 사람 표시는 true만
+      if (m.editedAt !== undefined && !Number.isFinite(m.editedAt)) delete m.editedAt;
+      if ((m as { urgent?: unknown }).urgent !== true || !m.human) delete (m as { urgent?: unknown }).urgent; // 긴급은 사람 글만
+      if ((m as { urgentRequest?: unknown }).urgentRequest !== true || m.human) delete (m as { urgentRequest?: unknown }).urgentRequest;
+      if (m.ref !== undefined) {
+        const r = m.ref as Partial<MessageRef> | null;
+        // 사람 글의 고침·지움·되살림·올림 + AI가 자기 글을 지운 알림(item 12 — 이 PC 것만, 다른 PC 글은 안 됨)
+        const aiDelete = !m.human && !m.origin && r?.kind === "delete";
+        m.ref = (m.human || aiDelete) && r && typeof r === "object" && (r.kind === "edit" || r.kind === "delete" || r.kind === "restore" || r.kind === "raise") && Number.isSafeInteger(r.seq)
+          ? { kind: r.kind, seq: r.seq!, quote: this.guard(String(r.quote ?? ""), { ...at, field: "quote" }), ...(typeof r.name === "string" ? { name: this.guard(r.name, { ...at, field: "name" }) } : {}) }
+          : undefined;
+        if (!m.ref) delete m.ref;
+      }
       return m;
     } catch {
       return null;
@@ -99,10 +120,13 @@ export class ChannelStore {
     return this.entries.get(id)?.channel;
   }
 
-  append(channelId: string, from: string, fromName: string, text: string, origin?: MessageOrigin): Message {
+  append(channelId: string, from: string, fromName: string, text: string, origin?: MessageOrigin, human?: true, ref?: MessageRef, flags: MessageFlags = {}): Message {
     const e = this.entries.get(channelId);
     if (!e) throw new Error(`Channel not found: ${channelId}`);
-    const msg: Message = { seq: ++e.seq, ts: Date.now(), channelId, from, fromName, text, ...(origin ? { origin } : {}) };
+    const urgent = human && flags.urgent ? { urgent: true as const } : {};
+    const request = !human && flags.urgentRequest ? { urgentRequest: true as const } : {};
+    const msg: Message = { seq: ++e.seq, ts: Date.now(), channelId, from, fromName, text, ...(origin ? { origin } : {}), ...(human ? { human } : {}), ...(ref ? { ref } : {}), ...urgent, ...request };
+    if (msg.urgent) e.urgent.push(msg.seq);
     e.ring.push(msg);
     this.trimRing(e);
     try {
@@ -159,7 +183,75 @@ export class ChannelStore {
     if (removed === 0) return 0;
     writeFileAtomic(e.file, out.length ? `${out.join("\n")}\n` : "");
     e.ring = e.ring.filter(keep);
+    const left = new Set(out.map((l) => { try { return (JSON.parse(l) as Message).seq; } catch { return -1; } }));
+    e.urgent = e.urgent.filter((s) => left.has(s));
     return removed;
+  }
+
+  /** 번호로 글 하나(메모리에 없으면 로그 파일에서). */
+  find(channelId: string, seq: number): Message | undefined {
+    const e = this.entries.get(channelId);
+    if (!e) return undefined;
+    return e.ring.find((m) => m.seq === seq) ?? (e.older ? this.olderThanRing(e).find((m) => m.seq === seq) : undefined);
+  }
+
+  /** 글 하나를 고친다(채팅 3단계 — 파일을 통째로 다시 써서 원자적으로). 없으면 false. */
+  replace(channelId: string, seq: number, patch: Partial<Pick<Message, "text" | "editedAt">>): boolean {
+    const e = this.entries.get(channelId);
+    if (!e) return false;
+    let found = false;
+    this.rewrite(e, (rows) => rows.map((r) => {
+      if (r.m?.seq !== seq) return r;
+      found = true;
+      const m = { ...r.m, ...patch };
+      return { line: JSON.stringify(m), m };
+    }));
+    if (!found) return false;
+    e.ring = e.ring.map((m) => (m.seq === seq ? { ...m, ...patch } : m));
+    return true;
+  }
+
+  /** 지웠던 글을 제 번호 자리에 되살린다(채팅 3단계). 같은 번호가 있으면 false. */
+  insert(channelId: string, m: Omit<Message, "channelId">): boolean {
+    const e = this.entries.get(channelId);
+    if (!e || !Number.isSafeInteger(m.seq) || m.seq <= 0 || this.find(channelId, m.seq)) return false;
+    const msg: Message = { ...m, channelId };
+    this.rewrite(e, (rows) => {
+      const at = rows.findIndex((r) => r.m !== null && r.m.seq > msg.seq);
+      const out = [...rows];
+      out.splice(at < 0 ? out.length : at, 0, { line: JSON.stringify(msg), m: msg });
+      return out;
+    });
+    // 메모리(링)는 최근 글만 든다 — 링 첫 글보다 옛 번호면 파일에만 있으면 된다
+    if (!e.older || e.ring.length === 0 || msg.seq > e.ring[0].seq) {
+      e.ring = [...e.ring, msg].sort((a, b) => a.seq - b.seq);
+      this.trimRing(e);
+    }
+    if (msg.seq > e.seq) e.seq = msg.seq;
+    if (msg.urgent && msg.human) e.urgent = [...e.urgent, msg.seq].sort((a, b) => a - b);
+    return true;
+  }
+
+  /** after 번호 뒤의 긴급 글 번호들(채팅 5-2). */
+  urgentSeqsAfter(channelId: string, after: number): number[] {
+    return (this.entries.get(channelId)?.urgent ?? []).filter((s) => s > after);
+  }
+
+  /** after 번호 뒤의 긴급 글 수(채팅 5-1). */
+  urgentAfter(channelId: string, after: number): number {
+    const e = this.entries.get(channelId);
+    return e ? e.urgent.filter((s) => s > after).length : 0;
+  }
+
+  /** 로그 파일을 고쳐 다시 쓴다. 손상 줄(m = null)은 그 자리에 그대로 남긴다. */
+  private rewrite(e: Entry, edit: (rows: { line: string; m: Message | null }[]) => { line: string; m: Message | null }[]): void {
+    let lines: string[] = [];
+    try { lines = fs.readFileSync(e.file, "utf8").split("\n").filter(Boolean); } catch { /* 파일 없음 — 빈 기록 */ }
+    const rows = lines.map((line) => {
+      try { const m = JSON.parse(line) as Message; return { line, m: Number.isSafeInteger(m?.seq) ? m : null }; } catch { return { line, m: null }; }
+    });
+    const out = edit(rows).map((r) => r.line);
+    writeFileAtomic(e.file, out.length ? `${out.join("\n")}\n` : "");
   }
 
   /** 채널 로그 파일 위치(등록된 채널만). */
@@ -210,6 +302,24 @@ export class ChannelStore {
       if (m.seq > after) out.push(m);
     }
     return out;
+  }
+
+  /** 메모리에 있는 최근 글 중 after 다음 것만(로그 파일은 읽지 않는다 — 자주 부르는 셈용, 사용자 DM 3단계). truncated = 더 옛 안 읽은 글이 파일에 있다. */
+  ringAfter(channelId: string, after: number): { messages: Message[]; truncated: boolean } {
+    const e = this.entries.get(channelId);
+    if (!e || after >= e.seq) return { messages: [], truncated: false };
+    const first = e.ring[0]?.seq ?? e.seq + 1;
+    return { messages: e.ring.filter((m) => m.seq > after), truncated: !!e.older && after + 1 < first };
+  }
+
+  /** beforeSeq보다 앞선 글 중 마지막 max개(번호 오름차순, 새 UI 채팅의 지난 글 넘겨 보기). 메모리보다 옛것은 로그 파일에서 읽는다. */
+  before(channelId: string, beforeSeq: number, max: number): Message[] {
+    const e = this.entries.get(channelId);
+    if (!e || max <= 0) return [];
+    const ring = e.ring.filter((m) => m.seq < beforeSeq);
+    if (ring.length >= max || !e.older) return ring.slice(-max);
+    const older = this.olderThanRing(e).filter((m) => m.seq < beforeSeq);
+    return [...older, ...ring].slice(-max);
   }
 
   /** ts 시각 이후 첫 글의 바로 앞 번호. 그런 글이 없으면 마지막 번호. */

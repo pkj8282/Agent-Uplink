@@ -8,12 +8,17 @@ import { randomBytes } from "node:crypto";
 import { HubClient } from "./hubClient.js";
 import { encodeFrame, FrameDecoder } from "../shared/framing.js";
 import { Hub } from "../hub/server.js";
-import { startTestHub, TEST_SECURE_DEPS, hasHangul, tempDir } from "../hub/testing.js";
+import { freePort, startTestHub, TEST_SECURE_DEPS, hasHangul, tempDir } from "../hub/testing.js";
 
 const HUB_ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "hub", "index.ts");
 const NODE_ARGS = ["--import", "tsx"];
-let portSeq = 49400;
-function freshPort(): number { return portSeq++; }
+// 포트는 OS가 비어 있다고 준 것을 쓴다 — 고정 번호(49400~)는 Windows 동적 포트 범위라 부하가 크면 다른 연결이 쥐고 있을 수 있다(간헐 실패 원인).
+const httpByPort = new Map<number, number>();
+async function freshPort(): Promise<number> {
+  const port = await freePort();
+  httpByPort.set(port, await freePort());
+  return port;
+}
 /** 데이터 폴더(언어 기본 ko — 기존 한국어 안내 단정을 유지한다). */
 function tmp(language: "ko" | "en" = "ko"): string {
   const d = tempDir("uplink-v2c-");
@@ -29,12 +34,13 @@ function makeClient(port: number, uuid: string, name: string): HubClient {
   process.env.UPLINK_DATA_DIR = dirByPort.get(port)!;
   process.env.UPLINK_IDLE_MINUTES = "0.1";
   process.env.UPLINK_TCP_PORT = String(port);
-  process.env.UPLINK_HTTP_PORT = String(port + 1000);
-  return new HubClient({ port, accountUuid: uuid, accountName: name, hubEntry: HUB_ENTRY, nodeArgs: NODE_ARGS });
+  process.env.UPLINK_HTTP_PORT = String(httpByPort.get(port) ?? port + 1000);
+  // tsx로 Hub를 띄우면 컴파일 시간이 들고, 전체 시험 중에는 PC가 바빠 3초를 넘길 수 있다 — 시험만 넉넉히 기다린다
+  return new HubClient({ port, accountUuid: uuid, accountName: name, hubEntry: HUB_ENTRY, nodeArgs: NODE_ARGS, spawnWaitMs: 15000 });
 }
 
 test("Hub 자동 spawn 후 login되고 whoami가 내 계정을 준다", async () => {
-  const port = freshPort();
+  const port = await freshPort();
   const c = makeClient(port, "acc-A", "A");
   const r = await c.whoami();
   assert.equal(r.uuid, "acc-A");
@@ -44,7 +50,7 @@ test("Hub 자동 spawn 후 login되고 whoami가 내 계정을 준다", async ()
 });
 
 test("두 계정이 lobby로 메시지를 주고받는다(fan-out)", async () => {
-  const port = freshPort();
+  const port = await freshPort();
   const a = makeClient(port, "acc-A", "A");
   const b = makeClient(port, "acc-B", "B");
   await Promise.all([a.whoami(), b.whoami()]); // 둘 다 login
@@ -56,7 +62,7 @@ test("두 계정이 lobby로 메시지를 주고받는다(fan-out)", async () =>
 });
 
 test("재연결 후에도 같은 계정으로 커서가 유지된다", async () => {
-  const port = freshPort();
+  const port = await freshPort();
   const a = makeClient(port, "acc-A", "A");
   const b = makeClient(port, "acc-B", "B");
   await Promise.all([a.whoami(), b.whoami()]);
@@ -69,7 +75,7 @@ test("재연결 후에도 같은 계정으로 커서가 유지된다", async () 
 });
 
 test("open_dm으로 연 채널로 두 계정이 DM을 주고받는다", async () => {
-  const port = freshPort();
+  const port = await freshPort();
   const a = makeClient(port, "acc-A", "A");
   const b = makeClient(port, "acc-B", "B");
   await Promise.all([a.whoami(), b.whoami()]);
@@ -85,7 +91,7 @@ test("open_dm으로 연 채널로 두 계정이 DM을 주고받는다", async ()
 });
 
 test("서버·채널을 만들고, 참가한 계정끼리 서버 채널로 메시지를 주고받는다(v3.1.1 참가제)", async () => {
-  const port = freshPort();
+  const port = await freshPort();
   const a = makeClient(port, "acc-A", "A");
   const b = makeClient(port, "acc-B", "B");
   await Promise.all([a.whoami(), b.whoami()]);

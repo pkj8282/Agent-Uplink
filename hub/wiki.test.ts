@@ -499,3 +499,17 @@ test("M10 글을 못 쓰면 새 축 이름도 남지 않는다", async () => {
     assert.equal((await w(h.a, "wiki_explore", { uuid: h.space })).axes[0].values.length, 3);
   } finally { h.stop(); }
 });
+
+test("대상별 삭제 권한(지우기 2단계): Wiki 글 하나도 끌 수 있고(기본 켬), 요소·아공간은 wikiItem만 따른다", async () => {
+  const h = await filled();
+  try {
+    const [c] = (await w(h.a, "wiki_search", { query: "체력" })).hits;
+    const snap = (await h.adm("admin_snapshot")).config;
+    assert.deepEqual(snap.deletePerms, { server: false, channel: false, wikiItem: false, wikiEntry: true, message: false, dm: false, account: false });
+    await h.adm("admin_set_config", { patch: { deletePerms: { wikiEntry: false } } });
+    await fails(h.a, "dev_delete_disabled", "wiki_delete", { uuid: c.uuid });
+    await h.adm("admin_set_config", { patch: { deletePerms: { wikiEntry: true, wikiItem: true } } });
+    await w(h.a, "wiki_delete", { uuid: c.uuid });
+    await w(h.a, "wiki_delete", { uuid: c.in.uuid });
+  } finally { h.stop(); }
+});

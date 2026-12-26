@@ -37,6 +37,11 @@ jobs:
       - name: Install
         run: npm ci
 
+      # 관리 앱 시험이 admin/ 의존성(QR 생성·해독)을 쓴다. 설치 스크립트(electron 내려받기)는 돌리지 않는다.
+      - name: Install (admin, for tests)
+        working-directory: admin
+        run: npm ci --ignore-scripts
+
       - name: Clean build
         shell: bash
         run: npm run clean && npm run build

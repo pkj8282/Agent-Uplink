@@ -8,7 +8,7 @@ test("영어 도구 텍스트에 한글이 없고, 두 언어의 도구·매개�
   const ko = toolTexts("ko");
   assert.equal(hasHangul(JSON.stringify(en)), false);
   assert.deepEqual(Object.keys(en.tools).sort(), Object.keys(ko.tools).sort());
-  assert.equal(Object.keys(en.tools).length, 19);
+  assert.equal(Object.keys(en.tools).length, 20);
   for (const k of Object.keys(en.tools) as (keyof typeof en.tools)[]) {
     assert.deepEqual(Object.keys(en.tools[k].params).sort(), Object.keys(ko.tools[k].params).sort(), k);
   }

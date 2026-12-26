@@ -9,7 +9,17 @@ export interface AdminConfig {
   wiki?: boolean;
   /** 구버전 Hub는 없음. */
   language?: LangSetting;
+  /** 채팅에 보일 이 PC 사람의 이름(채팅 2단계). 구버전 Hub는 없음, 빈 값 = 기본 이름. */
+  humanName?: string;
+  /** 깨우기(채팅 5-2): 전체 스위치와 켠 계정·서버(로비는 "lobby"). 구버전 Hub는 없음. */
+  wake?: WakeSettings;
+  /** AI 삭제 권한 — 대상별로만(지우기 2단계, 주인 결정 E7). 구버전 Hub는 없음. */
+  deletePerms?: DeletePerms;
 }
+
+export interface DeletePerms { server: boolean; channel: boolean; wikiItem: boolean; wikiEntry: boolean; message?: boolean; dm?: boolean; account?: boolean }
+
+export interface WakeSettings { allowed: boolean; accounts: string[]; servers: string[] }
 
 export type ConfigPatch = Partial<Omit<AdminConfig, "language">> & { language?: Lang };
 
@@ -19,11 +29,13 @@ export interface SnapshotDm { channelId: string; members: string[]; label: strin
 
 export interface TrashItem {
   id: string;
-  kind: "channel" | "server" | "account" | "orphan" | "dm" | "wiki";
+  kind: "channel" | "server" | "account" | "orphan" | "dm" | "wiki" | "message";
   name: string;
   serverName?: string;
   deletedAt: number;
   deletedBy: "admin" | "mcp" | "recovery";
+  /** AI가 지웠으면 그 계정 이름(item 12). */
+  deletedByName?: string;
   bytes: number;
   fileCount: number;
   intact: boolean;
@@ -121,19 +133,32 @@ export interface SecurityFinding {
   preview: string;
 }
 
+export interface ReadQuery { channelId: string; before?: number; after?: number; limit?: number }
+export interface ReadResult {
+  messages: { seq: number; ts: number; channelId: string; from: string; fromName: string; text: string; origin?: { scope: "remote"; spaceName: string; hubUser: string }; human?: true; editedAt?: number; ref?: { kind: "edit" | "delete" | "restore" | "raise"; seq: number; quote: string; name?: string }; urgent?: true; urgentRequest?: true }[];
+  /** 더 옛 글이 있다. */
+  more: boolean;
+}
+
 export interface Snapshot {
   config: AdminConfig;
   servers: SnapshotServer[];
   accounts: SnapshotAccount[];
   dms: SnapshotDm[];
-  /** undefined = 휴지통을 지원하지 않는 구버전 Hub. */
+  /** undefined = 휴지통을 지원하지 않는 구버전 Hub(또는 trashOmitted). */
   trash?: TrashItem[];
+  /** 휴지통 목록을 일부러 뺀 스냅샷(새 UI가 휴지통 화면을 안 볼 때). */
+  trashOmitted?: true;
   /** undefined = 보안 기록을 지원하지 않는 구버전 Hub. */
   findings?: SecurityFinding[];
   /** 이번 실행 동안 저장을 멈춘 색인 파일(데이터 폴더 기준). undefined = 구버전 Hub. */
   saveBlocked?: string[];
   /** 서버 참가자 종합 리스트(v3.1.1 Hub): 서버 관점 현재 참가자. 옛 Hub는 없음. */
   memberships?: Record<string, string[]>;
+  /** 사람이 안 읽은 AI 글 수와 긴급 요청 여부(사용자 DM에만, 3단계). 옛 Hub는 없음. */
+  userDmUnread?: Record<string, { count: number; request: boolean }>;
+  /** AI가 지운 때(item 12). 옛 Hub는 없음. */
+  aiDeletes?: number[];
   /** 서버 관점 참가 전적(한 번이라도 참가한 계정). */
   membershipHistory?: Record<string, string[]>;
   /** 참가자 관점(계정 → 서버). 계정 줄 표시에 쓴다 — 두 관점이 어긋나면 드러나게. */
@@ -143,11 +168,61 @@ export interface Snapshot {
 /** IPC 결과 봉투. hubDown은 Hub 미실행(접속 거부)일 때만 true. code는 Hub 오류 코드(관리 앱이 문구로 변환). */
 export type IpcResult<T> =
   | { ok: true; data: T }
-  | { ok: false; error: string; hubDown: boolean; code?: string; conflicts?: NameConflict[] };
+  | { ok: false; error: string; hubDown: boolean; code?: string; conflicts?: NameConflict[]; retryAt?: number };
+
+// ───── 관리 잠금 ─────
+export type LockMethod = "hello" | "otp";
+export interface LockView {
+  /** null = 꺼짐. */
+  method: LockMethod | null;
+  /** 설정이 손상됨(복구만). */
+  broken: boolean;
+  unlocked: boolean;
+  /** 켰던 잠금이 앱 밖에서 꺼졌다(복구). 한 번만 true. */
+  recovered: boolean;
+  uac: { uacOff: boolean; noPrompt: boolean; noSecureDesktop: boolean; autoLogon: boolean };
+}
+export type LockEvent = "locked" | "reauth";
+/** OTP 등록: 새 비밀과 그 QR의 칸(줄마다 "1"·"0"). */
+export interface LockEnrollment { secret: string; qr: string[] }
 
 /** preload가 window.admin으로 노출하는 API. */
+// ───── Wiki(새 UI, 보기만) — shared/wiki.ts의 응답 모양 가운데 화면이 쓰는 것 ─────
+export type WikiRead = "explore" | "search" | "read";
+export interface WikiAxis { id: string; name?: string; note?: string; values: { name?: string; note?: string }[] }
+export interface WikiPlace { axis: number; name?: string; value: number; label?: string }
+export interface WikiCount { items: number; contents: number; confirmed: number; links?: number }
+export interface WikiHome { uuid: string; title: string; place: WikiPlace[]; space?: true }
+export interface WikiLink { uuid: string; title: string; confirmed: boolean; place: WikiPlace[]; in: WikiHome }
+export interface WikiContentInfo { uuid: string; rev: number; title: string; confirmed: boolean; body?: string }
+export interface WikiNear { axis: number; name?: string; items: { uuid: string; title: string; value: number; label?: string }[]; more: number; empty: { value: number; label?: string }[]; emptyMore: number }
+export interface WikiPart { uuid: string; rev: number; title: string; body: string; byName: string; at: number; confirmed?: { how: string; byName: string; at: number }; in: WikiHome; also?: WikiPlace[][] }
+export interface WikiSpaces { type: "spaces"; spaces: ({ uuid: string; title: string; summary: string; axes: WikiAxis[] } & WikiCount)[]; problems: number }
+export interface WikiSpaceView {
+  type: "space"; uuid: string; title: string; summary: string; axes: WikiAxis[]; view?: number[]; promise: WikiContentInfo[]; problems: number;
+  links: WikiLink[]; linksMore: number; total: number; offset: number;
+  items: ({ uuid: string; title: string; summary: string; place: WikiPlace[] } & Omit<WikiCount, "items">)[];
+  groups?: ({ place: WikiPlace[] } & WikiCount)[];
+}
+export interface WikiItemView { type: "item"; uuid: string; title: string; summary: string; place: WikiPlace[]; space: { uuid: string; title: string }; contents: WikiContentInfo[]; links: WikiLink[]; near: WikiNear[] }
+export interface WikiSearch { type: "search"; total: number; hits: { uuid: string; title: string; confirmed: boolean; snippet: string; in: WikiHome; space: string }[] }
+export interface WikiParts { type: "read"; parts: WikiPart[]; missing: string[]; rest: string[]; before?: number }
+export type WikiReply = WikiSpaces | WikiSpaceView | WikiItemView | WikiSearch | WikiParts;
+
 export interface AdminApi {
-  snapshot(): Promise<IpcResult<Snapshot>>;
+  lockState(): Promise<IpcResult<LockView>>;
+  lockUnlock(code: string): Promise<IpcResult<void>>;
+  lockReauth(code: string): Promise<IpcResult<void>>;
+  /** 다시 인증 창이 끝났다(성공/취소) — main이 기다리던 명령을 이어 간다. */
+  lockReauthDone(ok: boolean): Promise<IpcResult<void>>;
+  lockEnrollStart(): Promise<IpcResult<LockEnrollment>>;
+  lockEnable(o: { method: LockMethod; secret?: string; code?: string }): Promise<IpcResult<void>>;
+  lockDisable(): Promise<IpcResult<void>>;
+  lockRecover(): Promise<IpcResult<void>>;
+  onLock(cb: (event: LockEvent) => void): void;
+  wiki(read: WikiRead, args: Record<string, unknown>): Promise<IpcResult<WikiReply>>;
+  /** withTrash=false면 휴지통 목록을 빼고(trashOmitted) 받는다. */
+  snapshot(opts?: { withTrash?: boolean }): Promise<IpcResult<Snapshot>>;
   setConfig(patch: ConfigPatch): Promise<IpcResult<AdminConfig>>;
   deleteChannel(channelId: string): Promise<IpcResult<void>>;
   deleteServer(serverId: string): Promise<IpcResult<void>>;
@@ -155,6 +230,21 @@ export interface AdminApi {
   deleteDm(channelId: string): Promise<IpcResult<void>>;
   restoreTrash(id: string, confirmRename: boolean): Promise<IpcResult<RestoreReport>>;
   emptyTrash(): Promise<IpcResult<{ removed: number }>>;
+  /** 새 UI 채팅: 대화 하나의 글(보기만, 읽은 위치를 안 바꾼다). */
+  read(q: ReadQuery): Promise<IpcResult<ReadResult>>;
+  /** 채팅 2단계: 사람 글 보내기(로비·이 PC 서버 채널만). */
+  send(channelId: string, text: string, urgent?: boolean): Promise<IpcResult<{ seq: number }>>;
+  /** 사용자 DM 2단계: 사람이 AI에게 DM을 건다(이미 있으면 그 DM). */
+  openDm(uuid: string): Promise<IpcResult<{ channelId: string }>>;
+  /** 클립보드에 쓴다(본체에서 — 창에 초점이 없어도). */
+  copyText(text: string): Promise<IpcResult<void>>;
+  /** 사용자 DM 3단계: 사람이 이 번호까지 봤다(안 읽은 수를 줄인다). */
+  markRead(channelId: string, seq: number): Promise<IpcResult<void>>;
+  /** 채팅 5-1: AI의 긴급 요청을 사람이 긴급으로 올린다. */
+  raise(channelId: string, seq: number): Promise<IpcResult<{ seq: number }>>;
+  /** 채팅 3단계: 사람 글 고치기·지우기(지우면 휴지통). */
+  editMessage(channelId: string, seq: number, text: string): Promise<IpcResult<{ seq: number }>>;
+  deleteMessage(channelId: string, seq: number): Promise<IpcResult<{ seq: number }>>;
   openViewer(page?: "wiki"): Promise<IpcResult<void>>;
   /** Hub 수동 시작(v3.1). started: false = 이미 떠 있음. 실패 code: no_launch_info | launch_untrusted. */
   startHub(): Promise<IpcResult<{ started: boolean }>>;

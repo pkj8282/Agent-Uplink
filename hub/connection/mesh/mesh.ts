@@ -10,7 +10,7 @@ import path from "node:path";
 import { writeFileAtomic } from "../../fsutil.js";
 import { validateName } from "../../names.js";
 import type { ChannelStore } from "../../channels.js";
-import { MAX_STORED_TEXT_LENGTH, MAX_TEXT_LENGTH, type Channel, type Message, type MessageOrigin } from "../../../shared/protocol.js";
+import { HUMAN_WIRE_ID, MAX_STORED_TEXT_LENGTH, MAX_TEXT_LENGTH, type Channel, type Message, type MessageOrigin } from "../../../shared/protocol.js";
 import type { SigningKeys } from "../../../shared/connCrypto.js";
 import { decodeVerifyCode, openVerifyAnswer, sealVerifyAnswer, VerifyStore, type Sealed } from "./verify.js";
 import { checkChain, cleanSigned, MAX_SIGNED_BYTES, openMesh, recordHash, signMesh, validRecordBody, type RecordBody, type Signed } from "../../../shared/meshRecord.js";
@@ -47,6 +47,8 @@ export interface RelayBody {
   hubUser: string;
   text: string;
   ts: number;
+  /** 사람 글(채팅 4단계). */
+  human?: true;
 }
 
 export interface AckBody {
@@ -76,7 +78,7 @@ export interface MeshDeps {
   /** 기록을 받아들인 뒤(거버넌스·중계가 쓴다). */
   onRecord?(body: RecordBody): void;
   /** 중계 쓰기를 받아 내 채널에 저장(로컬 전달·구성원 알림까지). 망 기록은 Mesh가 만든다. */
-  appendOwn?(ch: string, from: string, fromName: string, text: string, origin: MessageOrigin): Message | null;
+  appendOwn?(ch: string, from: string, fromName: string, text: string, origin: MessageOrigin, human?: true): Message | null;
   relayTimeoutMs?: number;
   /** 다른 이벤트(명령 등) — 처리했으면 true. */
   onOtherEvent?(e: { event: string; [k: string]: unknown }, from: MeshLink): boolean;
@@ -1089,7 +1091,9 @@ export class Mesh {
       from: g(`${b.origin}/${b.from}`, "from"),
       fromName: g(b.fromName, "fromName"),
       text: g(b.text, "text", true),
-      origin: { scope: "remote", spaceName: cat.body.spaceName, hubUser: g(b.hubUser, "hubUser") },
+      // 이 PC의 사람이 중계 쓰기로 보낸 글이 돌아온 것(<출처>/<나>/_user)이면 출처 없이(내 사람 글), 아니면 늘 원격 출처와 함께
+      ...(b.human === true && b.from === `${this.deps.self().spaceId}/${HUMAN_WIRE_ID}` ? {} : { origin: { scope: "remote" as const, spaceName: cat.body.spaceName, hubUser: g(b.hubUser, "hubUser") } }),
+      ...(b.human === true ? { human: true as const } : {}),
     });
     if (msg) this.deps.deliver(ch, msg);
   }
@@ -1103,6 +1107,7 @@ export class Mesh {
     const body: RecordBody = {
       origin: self.spaceId, ch: chId, n: (c?.n ?? 0) + 1, prev: c?.hash ?? "", seq: msg.seq, ts: msg.ts,
       from: msg.from, fromName: msg.fromName, hubUser: msg.origin?.hubUser ?? self.userName, via, text: msg.text,
+      ...(msg.human ? { human: true as const } : {}), // 없는 칸은 아예 넣지 않는다(옛 기록과 해시가 같게)
     };
     const signed = signMesh<RecordBody>("rec", body, self.keys);
     this.appendRecord(self.spaceId, chId, signed);
@@ -1127,12 +1132,12 @@ export class Mesh {
   }
 
   /** 망 거울 채널(m.<대상>.<채널>)에 쓴다: 이 서버가 서명해 망으로 보내고, 대상 서버의 응답(seq)을 기다린다. */
-  relayWrite(o: { mirrorId: string; from: string; fromName: string; hubUser: string; text: string }): Promise<{ ok: true; seq: number } | { ok: false; code: string }> {
+  relayWrite(o: { mirrorId: string; from: string; fromName: string; hubUser: string; text: string; human?: true }): Promise<{ ok: true; seq: number } | { ok: false; code: string }> {
     const p = this.parseMirror(o.mirrorId);
     if (!p || this.deps.policy?.blocked(p.origin) || this.deps.policy?.channelBlocked(p.origin, p.ch)) return Promise.resolve({ ok: false, code: "channel_not_found" });
     const self = this.deps.self();
     if (this.deps.policy?.noWrite?.(self.spaceId, o.hubUser)) return Promise.resolve({ ok: false, code: "relay_write_blocked" });
-    const body: RelayBody = { reqId: randomUUID(), entry: self.spaceId, entryName: self.spaceName, target: p.origin, ch: p.ch, from: o.from, fromName: o.fromName, hubUser: o.hubUser, text: o.text, ts: this.now };
+    const body: RelayBody = { reqId: randomUUID(), entry: self.spaceId, entryName: self.spaceName, target: p.origin, ch: p.ch, from: o.from, fromName: o.fromName, hubUser: o.hubUser, text: o.text, ts: this.now, ...(o.human ? { human: true as const } : {}) };
     const q = signMesh<RelayBody>("relay", body, self.keys);
     this.firstSeen(self.spaceId, `relay:${body.reqId}`);
     return new Promise((resolve) => {
@@ -1186,7 +1191,7 @@ export class Mesh {
     const text = g(b.text, "text", true);
     if (text.length > MAX_STORED_TEXT_LENGTH) return ack({ ok: false, code: "text_hidden_too_long" });
     const entryName = this.cats.get(b.entry)?.body.spaceName ?? g(b.entryName, "spaceName");
-    const msg = this.deps.appendOwn?.(b.ch, g(`${b.entry}/${b.from}`, "from"), g(b.fromName, "fromName"), text, { scope: "remote", spaceName: entryName, hubUser: g(b.hubUser, "hubUser") });
+    const msg = this.deps.appendOwn?.(b.ch, g(`${b.entry}/${b.from}`, "from"), g(b.fromName, "fromName"), text, { scope: "remote", spaceName: entryName, hubUser: g(b.hubUser, "hubUser") }, b.human === true ? true : undefined);
     if (!msg) return ack({ ok: false, code: "channel_forbidden" });
     this.onOwnMessage(b.ch, msg, [entryName]);
     ack({ ok: true, seq: msg.seq });
